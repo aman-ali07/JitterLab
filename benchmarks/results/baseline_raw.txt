@@ -1,0 +1,55 @@
+JitterLab benchmark report
+Status: completed
+Result: COMPLETE
+
+Provenance:
+  Network path: ipv4_loopback
+  Impairment: sender_before_sendto (sender-side simulated impairment before sendto, not a measured network effect)
+  Clock: clock_monotonic_same_host (same-host monotonic latency; includes simulated delay/jitter/queueing)
+  Topology: raw (3 threads; raw: no jitter buffer, unique arrivals delivered at t_recv)
+  Percentiles: nearest_rank; jitter estimator: rfc3550_smoothed_transit_v1
+  Protocol version: 1; model version: 1; schema version: 1
+
+Configuration:
+  rate_pps=1000 duration_s=5 payload_bytes=256 seed=20261229
+  loss_bp=0 burst_loss_bp=0 burst_length=4 delay_ns=0 jitter_ns=0 reorder_bp=0
+  playout_delay_ns=0 buffer_capacity_packets=4096
+
+Traffic (sender):
+  offered=5000 planned_loss_drops=0 planned_burst_drops=0 planned_reorder_pairs=0 send_attempts=5000
+  sent_ok=5000 send_errors=0 scheduler_late_sends=5000
+  scheduler_lateness_mean_ns=65917.339600 scheduler_lateness_max_ns=2867722
+
+Receiver (wire):
+  datagrams_total=5000 invalid_short=0 invalid_magic=0 invalid_version=0
+  invalid_flags=0 invalid_session=0 invalid_oversized=0 invalid_payload_size=0 foreign_session=0
+  valid_datagrams=5000 unique_arrivals=5000 duplicates=0 out_of_order=0
+  stale_outside_window=0 admission_drops=0 clock_violations=0
+
+Delivery:
+  delivered=5000 lost=0 expired_missing=0 late_dropped=0
+  buffer_overflow_dropped=0 admission_drops=0
+  wire_loss_ratio=0.000000 wire_delivery_ratio=1.000000 offered_loss_ratio=0.000000 delivery_ratio=1.000000
+
+Latency (ns):
+  percentiles_valid=true
+  wire: samples=5000 mean=71404.929400 p50=82051 p95=101038 p99=108579 max=220285
+  delivery: samples=5000 mean=71404.929400 p50=82051 p95=101038 p99=108579 max=220285
+
+Jitter (ns):
+  samples=4999 wire_smoothed=17782
+
+Throughput:
+  window_s=5
+  sent_payload_bytes_per_s=256000.000000 delivered_payload_bytes_per_s=256000.000000
+  sent_packets_per_s=1000.000000 delivered_packets_per_s=1000.000000
+
+Buffer:
+  enabled=false capacity_packets=null playout_delay_ns=0
+  admitted=null delivered=null late_dropped=null overflow_dropped=null expired_missing=null
+  occupancy_peak_packets=null occupancy_mean_packets=null occupancy_end_packets=null
+
+Completeness:
+  all_offers_resolved=true stats_queue_overflow=false percentiles_valid=true
+Completeness failures:
+  none

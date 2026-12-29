@@ -1,0 +1,219 @@
+# Captured from benchmarks/demo.sh (default 15s x 3 runs, seed 20261229, Release binary)
+# Full verbatim log: /tmp/opencode/m6-demo.log
+binary: /tmp/opencode/jitterlab-build-release/jitterlab
+
+=== 1/5 Raw baseline: real UDP loopback, sender-side impairment (loss 5%, jitter 20ms, reorder 10%) ===
+JitterLab benchmark report
+Status: completed
+Result: COMPLETE
+
+Provenance:
+  Network path: ipv4_loopback
+  Impairment: sender_before_sendto (sender-side simulated impairment before sendto, not a measured network effect)
+  Clock: clock_monotonic_same_host (same-host monotonic latency; includes simulated delay/jitter/queueing)
+  Topology: raw (3 threads; raw: no jitter buffer, unique arrivals delivered at t_recv)
+  Percentiles: nearest_rank; jitter estimator: rfc3550_smoothed_transit_v1
+  Protocol version: 1; model version: 1; schema version: 1
+
+Configuration:
+  rate_pps=1000 duration_s=15 payload_bytes=256 seed=20261229
+  loss_bp=500 burst_loss_bp=0 burst_length=4 delay_ns=0 jitter_ns=20000000 reorder_bp=1000
+  playout_delay_ns=0 buffer_capacity_packets=4096
+
+Traffic (sender):
+  offered=15000 planned_loss_drops=778 planned_burst_drops=0 planned_reorder_pairs=742 send_attempts=14222
+  sent_ok=14222 send_errors=0 scheduler_late_sends=14222
+  scheduler_lateness_mean_ns=86324.104978 scheduler_lateness_max_ns=3139874
+
+Receiver (wire):
+  datagrams_total=14222 invalid_short=0 invalid_magic=0 invalid_version=0
+  invalid_flags=0 invalid_session=0 invalid_oversized=0 invalid_payload_size=0 foreign_session=0
+  valid_datagrams=14222 unique_arrivals=14222 duplicates=0 out_of_order=10133
+  stale_outside_window=0 admission_drops=0 clock_violations=0
+
+Delivery:
+  delivered=14222 lost=0 expired_missing=0 late_dropped=0
+  buffer_overflow_dropped=0 admission_drops=0
+  wire_loss_ratio=0.000000 wire_delivery_ratio=1.000000 offered_loss_ratio=0.051867 delivery_ratio=0.948133
+
+Latency (ns):
+  percentiles_valid=true
+  wire: samples=14222 mean=10247722.093376 p50=10319471 p95=19099940 p99=19967480 max=22223337
+  delivery: samples=14222 mean=10247722.093376 p50=10319471 p95=19099940 p99=19967480 max=22223337
+
+Jitter (ns):
+  samples=14221 wire_smoothed=6029776
+
+Throughput:
+  window_s=15
+  sent_payload_bytes_per_s=242722.133333 delivered_payload_bytes_per_s=242722.133333
+  sent_packets_per_s=948.133333 delivered_packets_per_s=948.133333
+
+Buffer:
+  enabled=false capacity_packets=null playout_delay_ns=0
+  admitted=null delivered=null late_dropped=null overflow_dropped=null expired_missing=null
+  occupancy_peak_packets=null occupancy_mean_packets=null occupancy_end_packets=null
+
+Completeness:
+  all_offers_resolved=true stats_queue_overflow=false percentiles_valid=true
+Completeness failures:
+  none
+
+=== 2/5 Buffered candidate: same traffic/seed/impairment, playout delay 40ms ===
+JitterLab benchmark report
+Status: completed
+Result: COMPLETE
+
+Provenance:
+  Network path: ipv4_loopback
+  Impairment: sender_before_sendto (sender-side simulated impairment before sendto, not a measured network effect)
+  Clock: clock_monotonic_same_host (same-host monotonic latency; includes simulated delay/jitter/queueing)
+  Topology: buffered (4 threads; buffered: jitter buffer enabled, delivery latency includes playout delay)
+  Percentiles: nearest_rank; jitter estimator: rfc3550_smoothed_transit_v1
+  Protocol version: 1; model version: 1; schema version: 1
+
+Configuration:
+  rate_pps=1000 duration_s=15 payload_bytes=256 seed=20261229
+  loss_bp=500 burst_loss_bp=0 burst_length=4 delay_ns=0 jitter_ns=20000000 reorder_bp=1000
+  playout_delay_ns=40000000 buffer_capacity_packets=4096
+
+Traffic (sender):
+  offered=15000 planned_loss_drops=778 planned_burst_drops=0 planned_reorder_pairs=742 send_attempts=14222
+  sent_ok=14222 send_errors=0 scheduler_late_sends=14222
+  scheduler_lateness_mean_ns=79669.161862 scheduler_lateness_max_ns=6928423
+
+Receiver (wire):
+  datagrams_total=14222 invalid_short=0 invalid_magic=0 invalid_version=0
+  invalid_flags=0 invalid_session=0 invalid_oversized=0 invalid_payload_size=0 foreign_session=0
+  valid_datagrams=14222 unique_arrivals=14222 duplicates=0 out_of_order=10129
+  stale_outside_window=0 admission_drops=0 clock_violations=0
+
+Delivery:
+  delivered=14222 lost=0 expired_missing=778 late_dropped=0
+  buffer_overflow_dropped=0 admission_drops=0
+  wire_loss_ratio=0.000000 wire_delivery_ratio=1.000000 offered_loss_ratio=0.051867 delivery_ratio=0.948133
+
+Latency (ns):
+  percentiles_valid=true
+  wire: samples=14222 mean=10202328.436929 p50=10269926 p95=19053756 p99=19915869 max=21984119
+  delivery: samples=14222 mean=43992804.584587 p50=43994392 p95=44027333 p99=44072756 max=44084139
+
+Jitter (ns):
+  samples=14221 wire_smoothed=6036009
+
+Throughput:
+  window_s=15
+  sent_payload_bytes_per_s=242722.133333 delivered_payload_bytes_per_s=242722.133333
+  sent_packets_per_s=948.133333 delivered_packets_per_s=948.133333
+
+Buffer:
+  enabled=true capacity_packets=4096 playout_delay_ns=40000000
+  admitted=14222 delivered=14222 late_dropped=0 overflow_dropped=0 expired_missing=778
+  occupancy_peak_packets=40 occupancy_mean_packets=31.954793 occupancy_end_packets=0
+
+Completeness:
+  all_offers_resolved=true stats_queue_overflow=false percentiles_valid=true
+Completeness failures:
+  none
+
+=== 3/5 Validate saved JSON reports and render the canonical buffered report ===
+JitterLab benchmark report
+Status: completed
+Result: COMPLETE
+
+Provenance:
+  Network path: ipv4_loopback
+  Impairment: sender_before_sendto (sender-side simulated impairment before sendto, not a measured network effect)
+  Clock: clock_monotonic_same_host (same-host monotonic latency; includes simulated delay/jitter/queueing)
+  Topology: buffered (4 threads; buffered: jitter buffer enabled, delivery latency includes playout delay)
+  Percentiles: nearest_rank; jitter estimator: rfc3550_smoothed_transit_v1
+  Protocol version: 1; model version: 1; schema version: 1
+
+Configuration:
+  rate_pps=1000 duration_s=15 payload_bytes=256 seed=20261229
+  loss_bp=500 burst_loss_bp=0 burst_length=4 delay_ns=0 jitter_ns=20000000 reorder_bp=1000
+  playout_delay_ns=40000000 buffer_capacity_packets=4096
+
+Traffic (sender):
+  offered=15000 planned_loss_drops=778 planned_burst_drops=0 planned_reorder_pairs=742 send_attempts=14222
+  sent_ok=14222 send_errors=0 scheduler_late_sends=14222
+  scheduler_lateness_mean_ns=79669.161862 scheduler_lateness_max_ns=6928423
+
+Receiver (wire):
+  datagrams_total=14222 invalid_short=0 invalid_magic=0 invalid_version=0
+  invalid_flags=0 invalid_session=0 invalid_oversized=0 invalid_payload_size=0 foreign_session=0
+  valid_datagrams=14222 unique_arrivals=14222 duplicates=0 out_of_order=10129
+  stale_outside_window=0 admission_drops=0 clock_violations=0
+
+Delivery:
+  delivered=14222 lost=0 expired_missing=778 late_dropped=0
+  buffer_overflow_dropped=0 admission_drops=0
+  wire_loss_ratio=0.000000 wire_delivery_ratio=1.000000 offered_loss_ratio=0.051867 delivery_ratio=0.948133
+
+Latency (ns):
+  percentiles_valid=true
+  wire: samples=14222 mean=10202328.436929 p50=10269926 p95=19053756 p99=19915869 max=21984119
+  delivery: samples=14222 mean=43992804.584587 p50=43994392 p95=44027333 p99=44072756 max=44084139
+
+Jitter (ns):
+  samples=14221 wire_smoothed=6036009
+
+Throughput:
+  window_s=15
+  sent_payload_bytes_per_s=242722.133333 delivered_payload_bytes_per_s=242722.133333
+  sent_packets_per_s=948.133333 delivered_packets_per_s=948.133333
+
+Buffer:
+  enabled=true capacity_packets=4096 playout_delay_ns=40000000
+  admitted=14222 delivered=14222 late_dropped=0 overflow_dropped=0 expired_missing=778
+  occupancy_peak_packets=40 occupancy_mean_packets=31.954793 occupancy_end_packets=0
+
+Completeness:
+  all_offers_resolved=true stats_queue_overflow=false percentiles_valid=true
+Completeness failures:
+  none
+
+=== 4/5 Compare baseline vs candidate ===
+JitterLab comparison (delta = candidate - baseline)
+Baseline: status=completed topology=raw (3 threads) playout_delay_ns=0 buffer_capacity_packets=4096 seed=20261229
+Candidate: status=completed topology=buffered (4 threads) playout_delay_ns=40000000 buffer_capacity_packets=4096 seed=20261229
+Note: delta = candidate - baseline; null when either side is null.
+Note: buffering trades ordering for added latency and possible drops; it is not a universal improvement.
+
+Metric                                      Baseline         Candidate             Delta
+----------------------------------------------------------------------------------------
+offered                                        15000             15000                 0
+sent_ok                                        14222             14222                 0
+delivered                                      14222             14222                 0
+lost                                               0                 0                 0
+expired_missing                                    0               778               778
+late_dropped                                       0                 0                 0
+buffer_overflow_dropped                            0                 0                 0
+wire_p50_ns                                 10319471          10269926            -49545
+wire_p95_ns                                 19099940          19053756            -46184
+wire_p99_ns                                 19967480          19915869            -51611
+delivery_p50_ns                             10319471          43994392          33674921
+delivery_p95_ns                             19099940          44027333          24927393
+delivery_p99_ns                             19967480          44072756          24105276
+wire_jitter_ns                               6029776           6036009              6233
+occupancy_peak_packets                          null                40              null
+occupancy_end_packets                           null                 0              null
+wire_loss_ratio                             0.000000          0.000000          0.000000
+wire_delivery_ratio                         1.000000          1.000000          0.000000
+offered_loss_ratio                          0.051867          0.051867          0.000000
+delivery_ratio                              0.948133          0.948133          0.000000
+wire_mean_ns                         10247722.093376   10202328.436929     -45393.656447
+delivery_mean_ns                     10247722.093376   43992804.584587   33745082.491211
+sent_payload_bytes_per_s               242722.133333     242722.133333          0.000000
+delivered_payload_bytes_per_s          242722.133333     242722.133333          0.000000
+sent_packets_per_s                        948.133333        948.133333          0.000000
+delivered_packets_per_s                   948.133333        948.133333          0.000000
+occupancy_mean_packets                          null         31.954793              null
+
+=== 5/5 Reproducibility: repeat the raw run with the same seed and compare config + planned counts ===
+config and planned counts identical: offered=15000 planned_loss_drops=778 planned_burst_drops=0 planned_reorder_pairs=742
+
+Demo artifacts: /tmp/opencode/jitterlab-demo
+Note: configured impairment is simulated at the sender before sendto; observed counters and
+timing are measured from real loopback UDP and the monotonic clock. Buffering trades added
+latency and possible late/expired drops for ordering; it is not universally better.

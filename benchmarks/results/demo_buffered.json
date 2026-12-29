@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "kind": "jitterlab.benchmark",
+  "status": "completed",
+  "config": {
+    "rate_pps": 1000,
+    "duration_s": 15,
+    "payload_bytes": 256,
+    "seed": 20261229,
+    "loss_bp": 500,
+    "burst_loss_bp": 0,
+    "burst_length": 4,
+    "delay_ns": 0,
+    "jitter_ns": 20000000,
+    "reorder_bp": 1000,
+    "playout_delay_ns": 40000000,
+    "buffer_capacity_packets": 4096
+  },
+  "method": {
+    "network_path": "ipv4_loopback",
+    "impairment_placement": "sender_before_sendto",
+    "clock": "clock_monotonic_same_host",
+    "percentile_method": "nearest_rank",
+    "jitter_estimator": "rfc3550_smoothed_transit_v1",
+    "protocol_version": 1,
+    "model_version": 1
+  },
+  "environment": {
+    "os": "Linux",
+    "kernel": "6.8.0-163-generic",
+    "arch": "x86_64",
+    "logical_cpus": 4,
+    "compiler": "13.3.0",
+    "build_type": "Release",
+    "sanitizers": "none"
+  },
+  "threading": {
+    "topology": "buffered",
+    "thread_count": 4
+  },
+  "traffic": {
+    "offered": 15000,
+    "planned_loss_drops": 778,
+    "planned_burst_drops": 0,
+    "planned_reorder_pairs": 742,
+    "send_attempts": 14222,
+    "sent_ok": 14222,
+    "send_errors": 0,
+    "scheduler_late_sends": 14222,
+    "scheduler_lateness_mean_ns": 79669.161862,
+    "scheduler_lateness_max_ns": 6928423
+  },
+  "receiver": {
+    "datagrams_total": 14222,
+    "invalid_short": 0,
+    "invalid_magic": 0,
+    "invalid_version": 0,
+    "invalid_flags": 0,
+    "invalid_session": 0,
+    "invalid_oversized": 0,
+    "invalid_payload_size": 0,
+    "foreign_session": 0,
+    "valid_datagrams": 14222,
+    "unique_arrivals": 14222,
+    "duplicates": 0,
+    "out_of_order": 10129,
+    "stale_outside_window": 0,
+    "admission_drops": 0,
+    "clock_violations": 0
+  },
+  "delivery": {
+    "delivered": 14222,
+    "lost": 0,
+    "expired_missing": 778,
+    "late_dropped": 0,
+    "buffer_overflow_dropped": 0,
+    "admission_drops": 0,
+    "wire_loss_ratio": 0.000000,
+    "wire_delivery_ratio": 1.000000,
+    "offered_loss_ratio": 0.051867,
+    "delivery_ratio": 0.948133
+  },
+  "latency": {
+    "unit": "ns",
+    "percentiles_valid": true,
+    "wire_samples": 14222,
+    "wire_mean": 10202328.436929,
+    "wire_p50": 10269926,
+    "wire_p95": 19053756,
+    "wire_p99": 19915869,
+    "wire_max": 21984119,
+    "delivery_samples": 14222,
+    "delivery_mean": 43992804.584587,
+    "delivery_p50": 43994392,
+    "delivery_p95": 44027333,
+    "delivery_p99": 44072756,
+    "delivery_max": 44084139
+  },
+  "jitter": {
+    "unit": "ns",
+    "samples": 14221,
+    "wire_smoothed": 6036009
+  },
+  "throughput": {
+    "window_s": 15,
+    "sent_payload_bytes_per_s": 242722.133333,
+    "delivered_payload_bytes_per_s": 242722.133333,
+    "sent_packets_per_s": 948.133333,
+    "delivered_packets_per_s": 948.133333
+  },
+  "buffer": {
+    "enabled": true,
+    "capacity_packets": 4096,
+    "playout_delay_ns": 40000000,
+    "admitted": 14222,
+    "delivered": 14222,
+    "late_dropped": 0,
+    "overflow_dropped": 0,
+    "expired_missing": 778,
+    "occupancy_peak_packets": 40,
+    "occupancy_mean_packets": 31.954793,
+    "occupancy_end_packets": 0
+  },
+  "completeness": {
+    "all_offers_resolved": true,
+    "stats_queue_overflow": false,
+    "percentiles_valid": true,
+    "checks": []
+  }
+}
