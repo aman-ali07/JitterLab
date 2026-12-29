@@ -20,17 +20,18 @@ Non-negotiables:
 Read only what your task needs, in this order:
 
 1. `AGENTS.md` (this file)
-2. `docs/PROGRESS.md` — current milestone, claims, blockers, evidence log
-3. `docs/PRD.md` — canonical requirements (renamed to JitterLab)
-4. `docs/DECISIONS.md` — accepted ADRs that resolve ambiguities
-5. Your domain spec:
+2. `.opencode/skills/karpathy-guidelines/SKILL.md` — load it with the `skill` tool (ID: `karpathy-guidelines`) before writing, reviewing, or refactoring code; the vendored copy is authoritative (provenance in `SOURCE.md`)
+3. `docs/PROGRESS.md` — current milestone, claims, blockers, evidence log
+4. `docs/PRD.md` — canonical requirements (renamed to JitterLab)
+5. `docs/DECISIONS.md` — accepted ADRs that resolve ambiguities
+6. Your domain spec:
    - Protocol → `docs/PROTOCOL.md`
    - Impairment / RNG / scheduling → `docs/IMPAIRMENT.md`
    - Buffer / metrics / JSON / CSV / compare → `docs/METRICS_AND_REPORTS.md`
    - Threads / queues / lifecycle / modules → `docs/ARCHITECTURE.md`
    - CLI / flags / exit codes → `docs/CLI.md`
    - Tests / sanitizers / evidence → `docs/TESTING.md`
-6. `docs/ROADMAP.md` — the milestone and acceptance gate containing your task
+7. `docs/ROADMAP.md` — the milestone and acceptance gate containing your task
 
 Do not re-derive the design from scratch. If the docs leave a real gap, record it and raise it before inventing a convention.
 
@@ -42,9 +43,13 @@ If a required change contradicts the PRD, stop and report it. If it clarifies an
 
 ## 4. Current project state
 
-- The project directory contains documentation only. **No C++ code, CMake files, or tests exist yet.**
-- First implementation milestone is **M0** in `docs/ROADMAP.md`.
-- Start by reading `docs/PROGRESS.md`; claim a task there before starting work.
+- The repository contains the full C++17 implementation under `include/jitterlab/` and `src/`,
+  GoogleTest suites under `tests/`, CMake + sanitizer helpers, `benchmarks/` scripts, and the
+  documentation pack under `docs/`.
+- Milestones M0–M6 are tracked with observed evidence in `docs/PROGRESS.md`; consult it for the
+  current gate status, generated benchmark artifacts, and any remaining manual items.
+- New work should follow the remaining unchecked tasks in `docs/ROADMAP.md` and record evidence
+  in `docs/PROGRESS.md` (or its handoff if running as a parallel lane).
 
 ## 5. Orchestration workflow
 
@@ -75,7 +80,7 @@ Shared files — `CMakeLists.txt`, `include/jitterlab/clock.hpp`, public header 
 
 ## 7. Engineering guardrails
 
-Apply the Karpathy guidelines and craft rules:
+The Karpathy guidelines are vendored locally at `.opencode/skills/karpathy-guidelines/SKILL.md` and must be loaded before coding. Apply them together with these craft rules:
 
 - **Think before coding.** State assumptions; if a task is ambiguous after reading the docs, ask the orchestrator/user.
 - **Simplicity first.** No abstraction until it has at least two or three real call sites. No plugin systems, generic worker pools, or virtual transport wrappers.
@@ -88,7 +93,7 @@ Apply the Karpathy guidelines and craft rules:
 - **Memory bounds are structural.** Jitter buffer capacity, queues, and latency sample caps must be explicit and tested.
 - **Do not add deferred features** listed in `docs/ORCHESTRATION.md` §8 without a new accepted ADR.
 
-## 8. Verification commands (once M0 exists)
+## 8. Verification commands
 
 Build and test in `/tmp`, never under `/home`:
 
@@ -98,7 +103,7 @@ cmake --build /tmp/opencode/jitterlab-build
 ctest --test-dir /tmp/opencode/jitterlab-build --output-on-failure
 ```
 
-Sanitizer builds (once configured in M0):
+Sanitizer builds:
 
 ```sh
 cmake -S /home/aman/projects/jitterlab -B /tmp/opencode/jitterlab-build-asan -G Ninja \

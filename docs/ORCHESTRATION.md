@@ -18,13 +18,15 @@ This playbook defines how to run multiple AI agents on JitterLab without file co
 M0 Skeleton (orchestrator)
   ├── A: Protocol + sequence math
   ├── B: Impairment planner + RNG
-  └── C: Jitter buffer + metrics math
+  ├── C: Jitter buffer + metrics math
+  └── D: M5 report schema/JSON/CSV/compare (report model; may start once schema is frozen)
              │
              ▼
-      M4 Runtime: transport + queues + threads + loopback (needs frozen contracts from A/B/C)
+      M4 Runtime: transport + queues + threads + loopback (needs frozen contracts from A/B/C;
+                  emits the D report model)
              │
              ▼
-      M5 CLI + reports + benchmark + compare
+      M5 CLI + benchmark + compare (consumes the D report model)
              │
              ▼
       M6 Hardening, docs, benchmark matrix, demo
@@ -37,8 +39,9 @@ Lane details:
 | **A — Protocol** | 24-byte header, encode/decode, validation, modular sequence helpers | `include/jitterlab/protocol.hpp`, `src/protocol.cpp`, `tests/test_protocol.cpp` | Frozen header contract | B, C |
 | **B — Impairment** | Keyed RNG, loss/burst/jitter/reorder plan, due-time model | `include/jitterlab/impairment.hpp`, `src/impairment.cpp`, `tests/test_impairment.cpp` | Frozen RNG/impairment ADRs | A, C (C uses seq helper from frozen header) |
 | **C — Buffer/metrics** | Anchor playout state machine, pure metric functions, percentiles, jitter, occupancy | `include/jitterlab/jitter_buffer.hpp`, `include/jitterlab/metrics.hpp`, `src/jitter_buffer.cpp`, `src/metrics.cpp`, `tests/test_jitter_buffer.cpp`, `tests/test_metrics.cpp` | Protocol seq contract | A, B |
-| **D — Report/CLI** | Canonical JSON model/writer/parser, CSV, table, compare, arg parsing | `include/jitterlab/report.hpp`, `include/jitterlab/cli.hpp`, `src/report*.cpp`, `src/cli.cpp`, `tests/test_report.cpp` | Report schema frozen (can start after M1 or earlier) | A, B, C (if interfaces frozen) |
+| **D — Report** | Canonical JSON model/writer/parser, CSV, table, compare, schema validation | `include/jitterlab/report.hpp`, `src/report*.cpp`, `tests/test_report.cpp` | Report schema frozen (can start after M1 or earlier) | A, B, C (if interfaces frozen) |
 | **E — Runtime** | `UdpSocket`, `Clock`/`Transport` seams, bounded queues, `ErrorSlot`, sender/receiver/jitter/collector loops, orchestrator, loopback tests | `include/jitterlab/{clock,transport,runtime}.hpp`, `src/transport_udp.cpp`, `src/{runtime,collector,benchmark}.cpp`, `tests/test_loopback.cpp` | A, B, C contracts; D report model | Only one owner for runtime core |
+| **M5 — CLI/main** | Arg parsing/validation, commands, exit codes, signal handling, benchmark/report command wiring | `include/jitterlab/cli.hpp`, `src/cli.cpp`, `src/main.cpp`, `tests/test_cli.cpp` | Runtime (E) and report (D) contracts | Docs/verification lane |
 | **F — Verification/docs** | Test plan audit, sanitizer runs, benchmark matrix script, README/docs accuracy, demo script | `docs/TESTING.md`, `benchmarks/`, verification report; proposes doc fixes | Runnable code (M1+ for pure tests, M4+ for loopback) | All lanes (read-only during review) |
 
 **Suggested maximum parallel swarm**: 4 implementation lanes (A–D) during M1–M3; then 1 runtime owner (E) + 1 independent verifier (F) during M4; then 2 lanes (CLI/report polish and verification/docs) during M5–M6. More agents than independent surfaces creates merge conflicts and duplicated thought.
@@ -54,6 +57,8 @@ Lane details:
 | **M6** | Docs/verifier + benchmark runner | Sanitizers, performance matrix, deliverable audit, 60–90s demo based on a live run. |
 
 Do not run two agents on `CMakeLists.txt`, `src/runtime.cpp`, `src/benchmark.cpp`, `src/main.cpp`, `docs/PROGRESS.md`, or any frozen header simultaneously.
+
+**Single-host build/ownership isolation (P1-1):** This run used one host, not separate worktrees or containers; ownership was enforced by the disjoint file assignments above. All CMake builds, tests, sanitizer runs, and generated raw artifacts stayed under `/tmp/opencode/jitterlab-build*` and `/tmp/opencode/`; no build trees or downloaded dependencies were written under `/home`, and the repository working tree holds only source, docs, and small curated evidence copies. No separate worktrees were used. Verification gates used as V-gate equivalents: normal unit/loopback `ctest`, ASan/UBSan, TSan, end-to-end CLI/report smoke tests, the live demo, the 21-run benchmark matrix, and the opt-in soak, each recorded with command evidence in `PROGRESS.md`.
 
 ## 4. Orchestrator checklist per phase
 
@@ -135,7 +140,7 @@ Review verdicts: **accept**, **accept with follow-up (non-blocking)**, **request
 
 - Unit/pure tests: exact expected values, golden bytes, fake clock; no sleeps.
 - Loopback tests: ephemeral ports (`127.0.0.1:0`), clear induced effects, no exact wall-clock assertions; account for kernel loss.
-- Reproducibility: identical config + seed → identical plan/drop/reorder decisions and counts; timing values may differ within documented tolerance. Never promise bit-identical timestamps.
+- Reproducibility: identical config + seed → identical plan/drop/reorder decisions and counts; timing values may differ. Never promise bit-identical timestamps.
 - Benchmarks: generated by `jitterlab benchmark` / matrix script into files; include config, seed, topology, environment, repetitions.
 - Demo: record or script a live run and show resulting JSON/table, not precomputed output.
 - Sanitizers: ASan/UBSan for memory/UB; TSan for threaded integration. If unavailable, record the blocker instead of claiming clean.
@@ -143,6 +148,12 @@ Review verdicts: **accept**, **accept with follow-up (non-blocking)**, **request
 ## 8. Deferred features (do not add without an accepted ADR)
 
 - Ordered multi-worker receiver validation pool or `--rx-workers`.
+- Receiver-side impairment (all impairment is applied at the sender before `sendto`).
+- Drop-oldest jitter-buffer eviction policy (v1 drops the arriving packet on overflow).
+- Merging standalone receiver runs into the canonical report schema.
+- `--count`, raw packet-capture, and CSV-input modes.
+- Lua Wireshark dissector (optional external capture walkthrough only).
+- Authentication/MAC or encryption.
 - Lock-free queues, zero-copy, CPU affinity, huge pages.
 - Markov/Gilbert–Elliott bursts, configurable reorder hold, adaptive playout.
 - Retransmission, FEC, recovery, congestion control, RTP compatibility claims.

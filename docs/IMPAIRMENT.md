@@ -10,15 +10,18 @@ For every offered packet `i = 0 .. N-1` at configured `rate` (packets/second), w
 
 | Time | Definition |
 |---|---|
-| `slot_i` | Nominal offer time = start + `i / rate` seconds (computed as integer nanoseconds, see §3) |
+| `slot_offset_i` | Relative offer slot = `(i * 1e9ULL) / rate_pps` in integer nanoseconds (u64; no floating point) |
+| `slot_i` | `start_ns + slot_offset_i`; `start_ns` (the run epoch) is captured at runtime only after plan pre-pass |
 | `t_origin` | Sender monotonic time when the packet is constructed; written to `tx_time_ns`. Must be at/after `slot_i`, before impairment hold. |
-| `t_due` | Planned post-impairment release time from the model below |
-| `t_send` | Actual `sendto` time; `lateness = t_send - t_due` (clamped at 0 for "early" rounding only; report actual signed or non-negative as specified) |
+| `due_offset_i` | Planned relative due time = `slot_offset_i + delay_ns + jitter_ns` (u64 integer arithmetic) |
+| `t_due` | `start_ns + due_offset_i` |
+| `t_send` | Monotonic time captured at the actual send point, immediately before `sendto` after datagram construction; `late_ns = max(0, t_send - t_due)` |
 | `t_recv` | Receiver monotonic timestamp immediately after `recvfrom` |
 
+- Canonical plan data (`build_plan` / `ImpairmentPlan`) contains **only relative offsets** (`slot_offset_ns`, `due_offset_ns`) and contains no absolute `start_ns`. The runtime captures `start_ns` after the plan pre-pass and adds it when scheduling, so planning time does not shift the plan and the plan is independent of wall-clock time.
 - Sequence `i` is consumed when the packet is **offered**, before drop decisions. Simulated drops leave real sequence gaps at the receiver.
 - Configured values, planned decisions, and observed measurements are separate report fields (see `METRICS_AND_REPORTS.md`).
-- Sender-side drops are never counted as "sent" or "lost on the wire". Wire loss is `sent_ok - unique_arrivals` at finalization.
+- Sender-side drops are never counted as "sent" or "lost on the wire". Wire loss is `sent_ok - unique_arrivals` at finalization (only valid for complete runs with zero stale arrivals).
 
 ## 2. Configuration and validation
 
@@ -34,17 +37,21 @@ For every offered packet `i = 0 .. N-1` at configured `rate` (packets/second), w
 | Rate | `--rate` | integer 1–100000 pps | benchmark `1000` |
 | Duration | `--duration` | integer 1–600 s (benchmark) | benchmark `10` |
 
-Also reject: negative/non-finite numbers, values with more than 2 decimal places for percentages, `rate * duration > 10,000,000` (bounded latency samples), and `burst-length` invalid when `burst-loss > 0`. `--loss 5 --jitter 20 --duration 60` must remain valid.
+Also reject: negative or non-finite numbers, values outside the stated ranges, `rate * duration > 10,000,000` (bounded latency samples), and invalid `burst-length` when `burst-loss > 0`. `--loss 5 --jitter 20 --duration 60` must remain valid.
+
+Percentage grammar (loss, burst-loss, reorder): the raw argument must match `^[0-9]+(\.[0-9]{1,2})?$` and parse to `0.00`–`100.00` inclusive. Conversion to basis points is exact integer arithmetic: `whole * 100 + fractional_digits` (with fractional digits left-padded to 2 places, so `5` → `500`, `5.5` → `550`, `5.55` → `555`). No floats, signs (`+`/`-`), exponents, `NaN`/`inf`, leading/trailing whitespace, or `%` suffix are accepted.
 
 ## 3. Timing model
 
-- **Slots:** `slot_i = start_ns + floor(i * 1e9 / rate)` using integer arithmetic; `start_ns` is the run's planned start time. All deadlines are absolute monotonic nanoseconds. Do not use accumulated relative sleeps.
+- **Slots:** `slot_offset_i = (i * 1e9ULL) / rate_pps` using integer arithmetic (`i` and rate as unsigned integers; no doubles); absolute `slot_i = start_ns + slot_offset_i`, where `start_ns` is captured by the runtime after the plan pre-pass. All deadlines are absolute monotonic nanoseconds. Do not use accumulated relative sleeps.
 - **Delay + jitter (one-sided):** for a surviving packet,
   `jitter_ns = draw(JITTER, i) % (J_ns + 1)` where `J_ns = jitter_ms * 1,000,000` (so `0 <= jitter_ns <= J_ns`),
-  `t_due = slot_i + delay_ns + jitter_ns`.
+  `due_offset_i = slot_offset_i + delay_ns + jitter_ns`, `t_due = start_ns + due_offset_i`.
   `--delay` is the minimum induced delay; `--jitter J` adds an offset in `[0, J]`, expected `J/2`. Jitter alone can naturally change ordering.
 - **No negative delay.** `delay + jitter >= 0` always.
-- **Scheduler:** a min-heap ordered by `(t_due, sequence)` releases packets. The scheduler never draws random numbers and never sleeps per delayed packet. If a packet is overdue when the scheduler wakes, send it immediately (no catch-up burst) and record lateness. Pending due entries and late sends are bounded by total offered count/drain horizon.
+- **Scheduler:** a min-heap ordered by `(t_due, offered ordinal)` (ties broken by 64-bit offered ordinal; equivalently sequence while no wrap occurs) releases packets. The scheduler never draws random numbers and never sleeps per delayed packet. If a packet is overdue when the scheduler wakes, send it immediately (no catch-up burst) and record lateness. Pending due entries and late sends are bounded by total offered count/drain horizon.
+- **Observed lateness:** at the actual send point (immediately before `sendto`, after datagram construction), capture `t_send`; define `late_ns = max(0, t_send - t_due)` and `scheduler_late_sends = count(t_send > t_due)`. Mean and max lateness cover all send attempts (including failed ones); they are `null` iff `send_attempts == 0`. Do not use signed lateness wording.
+- **Reorder pre-pass:** reordering pairs survivors over the whole finite run, so it requires the full plan pre-pass and a finite offered count `N` (benchmark, or standalone sender with finite `--duration`). A streaming standalone sender (no `--duration`) with `--reorder > 0` is rejected as a usage/config error. Plan memory is `O(N)` (roughly 480 MB at the 10M-packet cap); reports summarize it with the compact count `planned_reorder_pairs`.
 
 ## 4. Deterministic RNG
 
@@ -68,7 +75,7 @@ draw(seed, purpose, index):
     return splitmix64(key)
 ```
 
-- `index` is the packet's 32-bit sequence number as uint64, except reorder which uses the first packet's sequence in the pair.
+- `index` is the packet's 64-bit offered ordinal `i` (not the wrapped 32-bit sequence), except reorder which uses the first packet's 64-bit offered ordinal in the pair. The benchmark cap of 10M offers means the ordinal fits comfortably in 64 bits.
 - Probability test with basis points: `draw(...) % 10000 < pct_bp`. Thus `0` never triggers, `10000` always triggers.
 - Jitter: `draw(JITTER, i) % (J_ns + 1)` as in §3.
 - No shared RNG stream: changing jitter settings does not change loss, burst, or reorder draws for the same sequence. Burst state is the only sequential state. Changing loss changes which packets survive to be paired for reorder; that coupling is inherent and documented.
@@ -103,7 +110,7 @@ After loss decisions, take the surviving packets in sequence order and pair cons
   - `b.due = b.due` (unchanged; already `slot_b + delay + jitter_b`)
   - `a.due = max(a.due, b.due) + 1 ns`
 - An unpaired final survivor is unchanged.
-- Ties in the min-heap break by sequence number (the earlier sequence first if due times are exactly equal); the forced +1 ns ensures a triggered pair is strictly inverted.
+- Ties in the min-heap break by 64-bit offered ordinal (the earlier offer first if due times are exactly equal); the forced +1 ns ensures a triggered pair is strictly inverted.
 - With `--jitter 0`, untriggered pairs keep offered order and triggered pairs always overtake because `b.due = slot_b + delay`, `a.due = slot_b + delay + 1 ns`, and the heap would otherwise prefer the earlier sequence at equal due time. With jitter > 0, natural reordering can also occur; tests of controlled reorder set jitter and burst/loss as needed.
 - `--reorder r` is a probability per eligible survivor pair, not per packet and not a guaranteed observed fraction. Selected pairs are recorded in the plan; observed out-of-order count comes from receiver arrival order.
 
@@ -123,9 +130,9 @@ The receiver never reads the sender plan to classify arrivals. The plan is used 
 
 Given identical binary/build, config, seed, and model version:
 
-- **Exact:** the plan (drop/burst flags, jitter offsets, selected reorder pairs, due times) and planned counts are identical. Planned drop counts and reorder selection counts must match run-to-run.
-- **Not exact:** OS scheduling, actual send times, socket delivery, latency, measured jitter, and observed out-of-order counts can vary because the real loopback path and scheduler are genuinely involved.
-- A benchmark report must record config, seed, protocol/model versions, topology, and environment data sufficient to rerun. Do not claim identical timestamps.
+- **Exact (relative, not wall-clock):** the canonical plan's relative offsets (`slot_offset_ns`, `due_offset_ns`), drop/burst flags, jitter offsets, selected reorder pairs, and planned counts (including `planned_reorder_pairs`) are identical. Reproducibility compares those relative offsets, decisions, pairs, and counts, never absolute timestamps. Planned drop counts and reorder selection counts must match run-to-run.
+- **Not exact:** `start_ns`, OS scheduling, actual send times, socket delivery, latency, measured jitter, and observed out-of-order counts can vary because the real loopback path and scheduler are genuinely involved.
+- A benchmark report must record config, seed, protocol/model versions, topology, deterministic environment metadata, and planned counts sufficient to rerun. Do not claim identical timestamps.
 - Multiple seeds are required before making statistical claims about loss/jitter/reorder behavior; one seed demonstrates reproducibility, not distribution quality.
 
 ## 9. Drain rule

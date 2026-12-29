@@ -24,9 +24,10 @@ This document is the binding module, threading, and lifecycle design for v1. It 
   - due min-heap                  - validate header               - events + final snapshots
   - sendto when due               - session latch / seq tracker   - exact metrics / checks
         │                                │
-        │ UDP loopback                   │ recv_q (bounded SPSC, capacity 4096)
-        ▼                                ▼
-  [kernel socket]  ──────────────► Jitter stage thread (only if playout-delay > 0)
+        │ UDP loopback                   │ recv_q (bounded SPSC, capacity 4096, buffered only)
+        ▼                                │
+  [kernel socket]  ──────────────► Receiver: unique-arrival events ──► stats_q (wire telemetry)
+                                   Jitter stage thread (only if playout-delay > 0)
                                    - anchor-based sequence schedule
                                    - release / expire / late / overflow
                                          │
@@ -34,7 +35,7 @@ This document is the binding module, threading, and lifecycle design for v1. It 
                                     stats_q (bounded MPSC, capacity 65536)
 ```
 
-Raw topology (`--playout-delay 0`, benchmark default): receiver emits unique-arrival events directly to `stats_q`; no jitter thread exists. Buffered topology (`--playout-delay > 0`): receiver feeds `recv_q`; jitter emits delivery/late/overflow events to `stats_q`.
+Raw topology (`--playout-delay 0`, benchmark default): receiver emits unique-arrival events directly to `stats_q`; no jitter thread exists. Buffered topology (`--playout-delay > 0`): the receiver emits each unique-arrival event to `stats_q` (wire latency/jitter telemetry) **and** pushes the packet into `recv_q` for the jitter stage; the jitter stage emits delivery/late/overflow events to `stats_q`. The collector therefore receives wire-arrival telemetry for both topologies and delivery events only from the jitter stage in buffered runs.
 
 ## 3. Module layout
 
@@ -45,7 +46,7 @@ include/jitterlab/
   protocol.hpp        # constants, 24-byte header, encode/decode/validate, modular seq compare
   clock.hpp           # Clock interface, SystemClock, deadline helpers
   transport.hpp       # abstract send/recv/wait transport seam (not a plugin system)
-  impairment.hpp      # keyed RNG, impairment config, planner, due order
+  impairment.hpp      # keyed RNG, impairment config, planner, due order (relative offsets)
   jitter_buffer.hpp   # pure anchor/deadline state machine
   metrics.hpp         # pure latency/percentile/jitter/throughput/occupancy math
   report.hpp          # canonical JSON model, parser/writer, CSV/table, compare
@@ -57,25 +58,36 @@ src/
   impairment.cpp
   jitter_buffer.cpp
   metrics.cpp
+  clock.cpp
   report_json.cpp
   report.cpp
   collector.cpp
   runtime.cpp
+  sender.cpp
+  receiver.cpp
   benchmark.cpp
   cli.cpp
   main.cpp
 tests/
+  test_smoke.cpp
   test_protocol.cpp
   test_impairment.cpp
   test_jitter_buffer.cpp
   test_metrics.cpp
   test_report.cpp
+  test_cli.cpp
+  test_runtime.cpp
   test_loopback.cpp
+  support/ctest_environment.cmake
   support/fake_clock.hpp
   support/fake_transport.hpp
 docs/                  # this pack
 benchmarks/
-  run_matrix.sh        # real benchmark executions (rates, payloads, capacities, topologies)
+  common.sh            # shared script helpers (path guard, Release build, report validation/compare)
+  demo.sh              # live demo (15 s/run: raw + buffered + raw repeat + report/compare)
+  run_matrix.sh        # minimal OFAT benchmark matrix (20 configs / 21 runs), raw outputs under /tmp
+  soak.sh              # opt-in long-run bounded-memory check
+  README.md            # benchmark scripts and artifact layout
 ```
 
 Rules:
@@ -91,8 +103,8 @@ Rules:
 |---|---|---|---|
 | **Main / orchestrator** | Config, socket lifetime, lifecycle decisions, final report | CLI, signals, ErrorSlot | Thread start/stop, final file/table export |
 | **Sender thread** | Send socket, sequence generator, due min-heap, burst state, sender counters | Absolute schedule/deadlines, stop flag | UDP datagrams via `sendto`; final sender snapshot |
-| **Receiver thread** | Receive socket, session latch, parser/validator, duplicate/reorder tracker, receiver counters | UDP readiness, stop flag | `recv_q` packets (buffered) or arrival events (raw); final receiver snapshot |
-| **Jitter stage thread** (buffered only) | Buffer entries, `anchor_seq`, `next_seq`, deadlines, occupancy, buffer counters | `recv_q`, clock, stop flag | Delivery/late/overflow events; final buffer snapshot |
+| **Receiver thread** | Receive socket, session latch, parser/validator, duplicate/reorder tracker, receiver counters | UDP readiness, stop flag | Unique-arrival events to `stats_q` (always, for wire telemetry); `recv_q` packets (buffered only; admission drops counted by receiver); final receiver snapshot |
+| **Jitter stage thread** (buffered only) | Buffer entries, `anchor_seq`, `next_seq`, deadlines, occupancy, buffer counters, `known_end_sequence_exclusive` (benchmark sets `N`) | `recv_q`, clock, stop flag | Delivery/late/overflow/expiry events to `stats_q`; final buffer snapshot |
 | **Stats collector thread** | All report accumulators, latency samples, jitter state, completeness checks | `stats_q` events and snapshots | Final `Report` to main |
 
 There is no thread pool, no sharded receiver, and no detached worker. Thread counts are:
@@ -104,10 +116,11 @@ The topology is reported (`threading.topology`, `threading.thread_count`). These
 
 ## 5. Queues and synchronization
 
-- **`recv_q`** — bounded SPSC queue, capacity 4096, receiver → jitter. Producer uses `try_push` only. If full, receiver drops admission (does not block socket intake) and increments `admission_drops`. This is a local overload signal, not configured loss.
+- **`recv_q`** — bounded SPSC queue, capacity 4096, receiver → jitter. Producer uses `try_push` only. If full, receiver drops admission (does not block socket intake) and increments `admission_drops`. This is a local overload signal, not configured loss. The receiver's sequence tracker window is sized from `N` (max `2²⁴`) in benchmarks so complete runs have zero stale arrivals.
+- **`JitterBuffer`** — benchmark config provides `known_end_sequence_exclusive = N` for drain/expiry (`drain_known`); exact-deadline arrivals are ordered deterministically (arrivals at the deadline are on time before release/expiry). `buffer.admitted` counts every insert/reaching-buffer unique arrival (including arrivals later rejected as late/overflow) = `unique_arrivals - admission_drops`.
 - **`stats_q`** — bounded MPSC queue under a mutex + condition variable, capacity 65536, carrying arrival events, delivery events, and final per-thread snapshots. Producers use `try_push`; on full, set `ErrorSlot` and stop the run. Silently dropping telemetry is forbidden. A full `stats_q` makes the run incomplete.
 - **`ErrorSlot`** — first fatal error wins, with thread role and message; wakes all waiters. Later errors do not overwrite the first.
-- **Stop flag / cancellation** — set by orchestrator or signal handler. Blocking waits use a predicate protected by the queue/controller mutex (or a timed wait bounded by the next absolute deadline), so wakeups cannot be lost.
+- **Stop flag / cancellation** — set by orchestrator or signal watcher. Blocking waits use a predicate protected by the queue/controller mutex (or a timed wait bounded by the next absolute deadline), so wakeups cannot be lost. The CLI blocks `SIGINT`/`SIGTERM` and consumes them synchronously in a joinable watcher thread via `sigtimedwait`, avoiding an async signal-handler flag race.
 - **Sockets** are nonblocking and driven by `poll` with a short bounded timeout; every wait checks stop and deadline. Never close a socket from another thread to interrupt a syscall.
 
 Do not introduce lock-free queues, per-packet atomics for aggregates, or callbacks that run report I/O on a producer thread.
@@ -122,7 +135,7 @@ Do not introduce lock-free queues, per-packet atomics for aggregates, or callbac
 
 ### Normal shutdown
 
-1. Stop generation after exactly `N` offers; sender flushes its due min-heap until all surviving packets are released or a configured drain deadline is reached. Delayed packets are never abandoned just because the offer window ended.
+1. Stop generation after exactly `N` offers; sender flushes its due min-heap until all surviving packets are due and released (the plan is finite). Delayed packets are never abandoned just because the offer window ended. There is no send-side drain deadline or run-level watchdog in v1; interruption cancels promptly (see ADR-017).
 2. Sender joins. Receiver continues until a quiet grace window after sender completion covering the maximum delay/jitter/reorder horizon, then stops and joins.
 3. Close `recv_q` only after receiver has joined; jitter drains known deadlines (expiring missing sequences through the known range in benchmark), then stops and joins.
 4. After every event producer has joined, close `stats_q`; collector drains remaining events, finalizes, runs completeness/accounting checks, and returns the report.
@@ -134,12 +147,13 @@ The receiver does not wait for a sentinel packet: UDP provides no end-of-stream 
 
 - Report the first error, skip graceful drain, set cancel/stop, wake all waits, and join **producer-first** (sender → receiver → jitter → collector) to avoid closing a queue while a producer can still push.
 - Mark the report aborted/incomplete with the error text; never emit a complete-looking report for a failed run.
-- Socket/config/I/O failures are errors, not simulated drops. Malformed/short datagrams and foreign-session packets are per-packet counters, not fatal errors. `EINTR` and `EAGAIN` are control flow.
+- Socket/config/I/O failures are errors, not simulated drops. Malformed/short datagrams and foreign-session packets are per-packet counters, not fatal errors. `EINTR` and `EAGAIN` are control flow; `ENOBUFS` increments `send_errors` and continues, while other permanent `sendto` errors or short sends abort.
 
 ## 7. Benchmark composition
 
 - `jitterlab benchmark` coordinates **one sender and one receiver in one process** over **real IPv4 loopback UDP** (ephemeral port). It uses the same library components as standalone `sender`/`receiver`; it does not duplicate packet logic.
 - The sender's impairment layer runs before `sendto`. The receiver observes actual socket arrivals. Statistics come from observed events; the sender plan is used only for stimulus verification and traffic accounting, never to tell the receiver what to count as arrived.
+- The benchmark fills `Report.environment` deterministically from `uname`, `sysconf` (logical CPU count), compiler version, and build-type/sanitizer compile-time macros — no timestamps or random IDs.
 - Baseline/compare runs execute **sequentially** with identical traffic/impairment/seed settings. Simultaneous benchmark processes contend for the machine and are not comparable.
 - Standalone `sender` and `receiver` do not merge reports: there is no control/report-exchange protocol in v1. A standalone receiver cannot know trailing missing sequence numbers, so it does not claim a complete delivery ratio.
 

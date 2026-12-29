@@ -38,53 +38,68 @@ A decoder must produce exactly those fields; an encoder must produce exactly tho
 
 ## 2. Session rules
 
-- Each sender run uses a nonzero 64-bit `session_id` from the OS CSPRNG (`getrandom`), unless the user explicitly provides `--session-id`. Session metadata is not authentication.
+- Each sender run uses a nonzero 64-bit `session_id` drawn from the OS CSPRNG (`getrandom`), retrying on `EINTR`, redrawing if zero, and failing startup with exit code 2 rather than falling back to a weak PRNG; the user may explicitly provide `--session-id` instead. Session metadata is not authentication.
 - Receiver behavior:
   - With `--session-id <id>`, accept only that ID; packets from any other session increment `foreign_session` and are dropped.
   - Without a filter, latch the first valid packet's session; packets from other sessions increment `foreign_session`. Do not silently switch sessions on idle timeout (stale packets from a previous run must not contaminate statistics). A new receiver process starts a new latch.
-- One receiver serves one session. Reports always record the session ID.
+- One receiver serves one session. Canonical benchmark JSON/CSV reports do **not** include the random session ID, so same-seed report configuration stays deterministic (ADR-014); it is printed only in human sender/standalone diagnostics. `--session-id` remains an optional explicit filter on receiver commands and an optional explicit ID for standalone sender.
 
 ## 3. Sequence arithmetic
 
-- Sequence numbers are `uint32_t`, assigned when a packet is **offered** (constructed), before impairment decisions. Packets dropped or delayed by impairment still consume a sequence number; sequence numbers are never reused within a session.
+- Sequence numbers are `uint32_t`, assigned when a packet is **offered** (constructed), before impairment decisions: `sequence = offered ordinal mod 2³²`. Packets dropped or delayed by impairment still consume a sequence number. A valid session is capped at `2³²` offers; the benchmark cap of 10,000,000 offered packets cannot wrap. A standalone sender must end the session and start a new receiver before reusing sequence numbers. New sessions start at 0.
 - Ordering comparisons use modular half-range arithmetic, not raw `<`/`>`:
-  - `diff(a, b) = static_cast<int32_t>(a - b)` (wrapping 32-bit arithmetic). Positive means `a` is ahead of `b` within a half-range window.
-  - `before(a, b)` (a is behind b) = `a != b && diff(b, a) > 0`, valid for a window smaller than 2³¹.
+  - `seq_diff(a, b)` converts `uint32_t d = a - b` portably without signed-overflow or implementation-defined casts: `d <= 0x7FFFFFFF ? int32_t(d) : -int32_t(0x100000000ULL - d)`. `diff > 0` means `a` is ahead of `b`; `diff < 0` means behind; `diff == 0` means equal; exact half-range `d == 0x80000000` is unordered (treated as stale in tracking).
+  - `before(a, b)` (a is behind b) = `a != b && seq_diff(b, a) > 0`, valid only inside a half-range window.
   - Sequences wrap naturally: `0xFFFFFFFF + 1 == 0`.
 - All tracking and buffer logic must work for a stream crossing `0xFFFFFFFF → 0`; unwrapped and wrapped traces with the same relative offsets must produce identical metrics.
-- Bounded tracking window: receiver duplicate/reorder tracking is bounded (e.g. half-range / configured window). A sequence outside the active window is counted as `stale_outside_window`, never guessed into `lost` or `duplicates`.
+- Bounded tracking window: the receiver's duplicate/reorder tracker has a fixed default window `W = 2²⁰` sequences. A benchmark receiver may size `W` from `N` so it covers the offered span (zero stale arrivals), with a maximum of `2²⁴`. A sequence outside the active window is counted as `stale_outside_window`, never guessed into `lost` or `duplicates`.
 
 ### Classification at first arrival (receiver, before buffer)
 
-- If sequence already seen in the active window → **duplicate** (count; do not admit to buffer).
-- Else if sequence is behind the highest sequence seen so far (modularly) → **out_of_order** (count) and still a unique arrival.
-- Else → in-order unique arrival (it may fill a previously observed gap; do not declare the gap lost yet).
-- Missing sequences are only confirmed lost/expired at playout/grace deadlines or at finalized stream end. `lost` is computed from sender accounting and final unique arrivals, not by prematurely declaring gaps lost.
+Decision order, given the highest sequence seen so far `h`:
+
+1. **Ahead of `h`** (within half-range) → unique in-order arrival, becomes the new highest (it may fill a previously observed gap; do not declare gaps lost yet).
+2. **Stale check:** backward age `age = (h - s) mod 2³²`; if `s` is exactly half-range away (`age == 0x80000000`, unordered) or `age >= W` (including a half-range tie and a formerly tracked sequence that has aged out) → **stale_outside_window**, never duplicate/lost.
+3. **Already seen** in the active window → **duplicate** (count; do not admit to buffer).
+4. **Else** `s` is behind `h` but inside the window and unseen → **out_of_order** (count) and still a unique arrival.
+5. Otherwise in-order unique arrival.
+- A packet may fill an earlier gap; it is still counted out-of-order. Missing sequences are only confirmed lost/expired at playout/grace deadlines or at finalized stream end. `lost` is computed from sender accounting and final unique arrivals, not by prematurely declaring gaps lost.
 
 ## 4. Timestamps and clock domain
 
 - Sender `tx_time_ns` = actual monotonic clock when the packet is constructed for its offer slot, **before** impairment delay, jitter hold, or queueing. Therefore end-to-end latency includes simulated delay and real scheduling/transport time.
 - Receiver captures the monotonic clock immediately when the receive call returns, before validation, logging, buffering, or any other work, and stores that value as `rx_time_ns`. v1 does not use kernel receive timestamps (`SO_TIMESTAMPNS` is deferred).
-- `rx_ns - tx_ns` is valid only when both endpoints share a clock domain — same host using `CLOCK_MONOTONIC`, as in benchmark and loopback tests. `tx_ns - rx_ns` negative values are **clock-domain violations**: exclude from latency, increment `clock_violations`, and mark the run incomplete. Never clamp or underflow.
+- `rx_ns - tx_ns` is valid only when both endpoints share a clock domain — same host using `CLOCK_MONOTONIC`, as in benchmark and loopback tests. Compare the unsigned timestamps **before** subtracting: `t_recv < t_tx` (equivalently `tx_ns > rx_ns`) is a **clock-domain violation**. Never subtract before comparing, clamp, or allow underflow. A violating unique packet is counted once in `clock_violations`, excluded from wire latency and jitter and from delivery latency, and marks the run incomplete.
 - Jitter buffer playout deadlines use the receiver's local monotonic arrival clock, not the embedded sender timestamp.
 - Scheduler lateness (`actual_send - due_time`) is measured and reported locally by the sender; it is not written into the header.
 
 ## 5. Validation and rejection categories
 
-Validation is stateless and structural, checked before payload handling:
+Validation is stateless and structural, checked at the receiver in this exact order:
+
+1. `datagram_length < 24` → `invalid_short`
+2. `datagram_length > 1452` (or `24 + max payload`) → `invalid_oversized`
+3. bad magic → `invalid_magic`
+4. `version != 1` → `invalid_version`
+5. `flags != 0` → `invalid_flags`
+6. `session_id == 0` → `invalid_session`
+7. configured payload-size mismatch (benchmark receiver) → `invalid_payload_size`
+8. post-structural session filter → `foreign_session` (only after the structural checks above pass)
 
 | Condition | Category/counter |
 |---|---|
 | `datagram_length < 24` | `invalid_short` |
+| `datagram_length > 1452` (or 24 + max payload) | `invalid_oversized` |
 | bad magic | `invalid_magic` |
 | version != 1 | `invalid_version` |
 | flags != 0 | `invalid_flags` |
-| `datagram_length > 1452` (or 24 + max payload) | `invalid_oversized` |
-| session mismatch | `foreign_session` |
-| optional configured payload-size mismatch (if a fixed payload size is enforced) | `invalid_payload_size` |
+| `session_id == 0` | `invalid_session` |
+| configured payload-size mismatch (benchmark receiver) | `invalid_payload_size` |
+| session mismatch (after structural validation) | `foreign_session` |
 
-- A valid datagram has `24 <= length <= 1452`; payload may vary per packet at protocol level, though a benchmark/sender run uses a constant configured payload size.
-- Receive buffers must be able to observe truncation: receive into a buffer sized for the maximum UDP datagram (65535 bytes) or use `recvmsg` with `MSG_TRUNC`; otherwise an oversized datagram is truncated and can masquerade as valid.
+- `invalid_total` (CSV) is the sum of the seven structural invalid categories (`invalid_short`, `invalid_oversized`, `invalid_magic`, `invalid_version`, `invalid_flags`, `invalid_session`, `invalid_payload_size`); `foreign_session` is a separate valid-structure counter.
+- A valid datagram has `24 <= length <= 1452` and nonzero session. Payload may vary per packet at protocol level. Enforcement policy: the benchmark receiver enforces the configured payload size after structural checks (including zero-session before payload-size); the standalone receiver disables payload-size enforcement (`kNoPayloadSizeCheck`), so `invalid_payload_size` is 0 for standalone runs.
+- A zero-length UDP datagram is observed and classified as `invalid_short` (no zero-length packet is valid). Receive buffers must be able to observe the true datagram length: receive into a buffer sized for the maximum UDP datagram (65535 bytes) or use `recvmsg` with `MSG_TRUNC` and use the returned real length; otherwise an oversized datagram is truncated and can masquerade as valid.
 - Rely on the UDP checksum for accidental corruption; no authentication/MAC in v1. A corrupted datagram that passes checksum is out of scope.
 
 ## 6. Versioning
