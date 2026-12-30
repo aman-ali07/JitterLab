@@ -106,6 +106,7 @@ entries are kept for history; post-synthesis entries start 2026-12-30.
 | 2026-12-30 | orchestrator | **Live demo (final tree)** | `benchmarks/demo.sh` → rc 0, 15 s × 3 runs (raw, buffered playout 40 ms, raw repeat), both JSON validated, table + 30-key compare rendered with separated columns, reproducibility `offered=15000 planned_loss_drops=778 planned_burst_drops=0 planned_reorder_eligible_pairs=7111 planned_reorder_pairs=742`; log `/tmp/opencode/m6-demo-final.log`; artifacts `/tmp/opencode/jitterlab-results/demo/` |
 | 2026-12-30 | orchestrator | **Opt-in soak (M6-T7)** | `JITTERLAB_TEST_BIN=/tmp/opencode/jitterlab-build-release/jitterlab_tests JITTERLAB_LONG_RUN_DURATION=60 JITTERLAB_SOAK_LOG=/tmp/opencode/jitterlab-soak-final.log benchmarks/soak.sh` → rc 0, `[ OK ] Loopback.LongRunOptIn (121059 ms)`, `[ PASSED ] 1 test` (60 s raw + 60 s buffered); log `/tmp/opencode/m6-soak-final.log` |
 | 2026-12-30 | orchestrator | **Docs deliverables + scans** | Added `docs/PERFORMANCE.md`, `docs/DEMO.md`, `docs/NON_GOALS.md` (linked from PRD §10); updated README/TESTING/ROADMAP/AGENTS/benchmarks README/MANIFEST; removed stale pre-synthesis top-level result files; relative Markdown link scan 0 broken; schema-v1 stale-term grep only explicit negations/historical records; exact report assertions rechecked by test suite |
+| 2026-12-30 | website | **Single-page component explainer + Pages** | `site/` Next.js 16 static export built in `/tmp/opencode/jitterlab-site` (`NEXT_PUBLIC_BASE_PATH=/JitterLab npm run build`); Playwright desktop/mobile checks: 16 component cards, 9 pipeline stages, 3 report views, 3 install tabs, copy-to-clipboard, mobile menu, no overflow/console errors, WebGL shader `glError=0`; live at <https://aman-ali07.github.io/JitterLab/> via `.github/workflows/pages.yml` (run 52760617938 success); live check: title, shader, fonts, 16 cards, 9 stages, 0 errors |
 
 ## Test classification (M0-T6 / synthesis)
 
@@ -147,6 +148,29 @@ Every new or changed behavior test is classified below:
     the authoritative handoff classification.
 
 ## Handoff log
+
+### 2026-12-30 — Website lane — single-page component explainer
+
+```text
+Task: Website (out-of-roadmap) — explain every JitterLab component
+Status: done
+Files changed: site/**, .github/workflows/pages.yml, README.md, docs/PROGRESS.md
+Behavior: Static-export Next.js 16 single page using the supplied ShaderBackground WebGL
+  component; 9-stage pipeline, 16-card filterable atlas, verified-v1 report views (raw /
+  buffered / compare), verification grid, scope limits, install tabs. Deployed to GitHub
+  Pages at https://aman-ali07.github.io/JitterLab/.
+Evidence:
+  - NEXT_PUBLIC_BASE_PATH=/JitterLab npm run build (in /tmp/opencode/jitterlab-site) → rc 0
+  - Playwright desktop + mobile: 16 cards, 9 stages, filter counts 5/5/4/2/16, report tabs,
+    3 install tabs, clipboard copy, mobile menu, no horizontal overflow, 0 console errors,
+    shader glError=0
+  - Deploy website workflow 52760617938 → success; live check → 200, title, fonts, shader,
+    16 cards, 9 stages, 0 errors
+Known limits / never-seen-red: Site content is static text authored from committed docs;
+  no automated content-drift test against docs/PERFORMANCE.md.
+Docs updated: README.md, docs/PROGRESS.md, site/README.md
+Next recommended task: none required for v1
+```
 
 ### 2026-12-30 — Orchestrator — final v1 synthesis verification and delivery
 
