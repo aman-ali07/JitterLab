@@ -39,7 +39,7 @@ set(JITTERLAB_CORE_SOURCES
 add_library(jitterlab_core STATIC ${JITTERLAB_CORE_SOURCES})
 target_include_directories(jitterlab_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_link_libraries(jitterlab_core PUBLIC Threads::Threads)
-target_compile_options(jitterlab_core PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(jitterlab_core PRIVATE -Wall -Wextra -Wpedantic -Werror)
 
 set(_jitterlab_sanitizers "${JITTERLAB_SANITIZE}")
 if(_jitterlab_sanitizers STREQUAL "")
@@ -53,10 +53,11 @@ jitterlab_apply_sanitizers(jitterlab_core)
 
 add_executable(jitterlab src/main.cpp)
 target_link_libraries(jitterlab PRIVATE jitterlab_core)
-target_compile_options(jitterlab PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(jitterlab PRIVATE -Wall -Wextra -Wpedantic -Werror)
 jitterlab_apply_sanitizers(jitterlab)
 
 if(JITTERLAB_BUILD_TESTS)
+  enable_testing()
   include(CTest)
   find_package(GTest CONFIG QUIET)
   if(NOT GTest_FOUND)
@@ -91,14 +92,16 @@ if(JITTERLAB_BUILD_TESTS)
   target_link_libraries(jitterlab_tests PRIVATE jitterlab_core GTest::gtest_main)
   target_compile_definitions(jitterlab_tests PRIVATE
     JITTERLAB_BINARY_PATH="$<TARGET_FILE:jitterlab>")
-  target_compile_options(jitterlab_tests PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(jitterlab_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   jitterlab_apply_sanitizers(jitterlab_tests)
   include(GoogleTest)
 
   # Tests share sockets, ports and timing-sensitive loopback runs, so run them serially under
   # CTest with a hard timeout. Sanitizer environment is applied in the included CTest script
-  # because gtest_discover_tests splits semicolon-separated property values.
+  # because gtest_discover_tests splits semicolon-separated property values. PRE_TEST discovery
+  # avoids executing test binaries at configure/build time (TSan cannot run there).
   gtest_discover_tests(jitterlab_tests
+    DISCOVERY_MODE PRE_TEST
     DISCOVERY_TIMEOUT 30
     PROPERTIES
       TIMEOUT 120

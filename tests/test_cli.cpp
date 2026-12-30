@@ -81,7 +81,7 @@ class Child {
     return *this;
   }
 
-  static Child spawn(const std::vector<std::string>& args) {
+  static Child spawn(const std::vector<std::string>& args, const std::string& cwd = "") {
     Child child;
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
@@ -106,6 +106,9 @@ class Child {
 
     const pid_t pid = fork();
     if (pid == 0) {
+      if (!cwd.empty() && chdir(cwd.c_str()) != 0) {
+        _exit(127);
+      }
       if (dup2(out_pipe[1], STDOUT_FILENO) < 0 || dup2(err_pipe[1], STDERR_FILENO) < 0) {
         _exit(127);
       }
@@ -206,8 +209,9 @@ class Child {
   int err_fd_ = -1;
 };
 
-ProcessResult run_cli_args(const std::vector<std::string>& args, int timeout_ms = 15000) {
-  Child child = Child::spawn(args);
+ProcessResult run_cli_args(const std::vector<std::string>& args, int timeout_ms = 15000,
+                           const std::string& cwd = "") {
+  Child child = Child::spawn(args, cwd);
   if (!child.valid()) {
     ProcessResult failed;
     failed.err = "failed to spawn jitterlab binary";
@@ -270,6 +274,22 @@ bool write_file(const std::string& path, const std::string& content) {
 bool path_exists(const std::string& path) {
   struct stat info {};
   return stat(path.c_str(), &info) == 0;
+}
+
+// Human-readable CLI output must be ASCII-only and at most 79 columns per line.
+void expect_ascii_within_width(const std::string& text, const std::string& context) {
+  std::istringstream in(text);
+  std::string line;
+  int line_number = 0;
+  while (std::getline(in, line)) {
+    ++line_number;
+    EXPECT_LE(line.size(), 79u) << context << " line " << line_number << ": " << line;
+    for (const char ch : line) {
+      const unsigned char byte = static_cast<unsigned char>(ch);
+      EXPECT_TRUE(byte >= 0x20 && byte <= 0x7e)
+          << context << " line " << line_number << " has non-ASCII/control byte: " << line;
+    }
+  }
 }
 
 // Replaces the string value of the first occurrence of a JSON key (whitespace-insensitive
@@ -362,6 +382,7 @@ std::uint16_t free_udp_port() {
 
 }  // namespace
 
+// never-seen-red
 TEST(Cli, RequiredAndDefaults) {
   const std::vector<std::vector<std::string>> invalid_cases = {
       {},
@@ -369,6 +390,18 @@ TEST(Cli, RequiredAndDefaults) {
       {"-x"},
       {"--help", "extra"},
       {"help", "extra"},
+      // Removed short aliases and `help` command are usage errors.
+      {"-h"},
+      {"-V"},
+      {"help"},
+      {"sender", "-h"},
+      {"sender", "help"},
+      {"receiver", "-h"},
+      {"benchmark", "-h"},
+      {"report", "-h"},
+      {"sender", "--version"},
+      {"benchmark", "--help", "extra"},
+      {"report", "--help", "extra"},
       // sender: missing required, unknown, bad values, duplicates
       {"sender"},
       {"sender", "--port", "9000"},
@@ -389,7 +422,9 @@ TEST(Cli, RequiredAndDefaults) {
       {"sender", "--port", "9000", "--rate", "50", "--seed", "18446744073709551616"},
       {"sender", "--port", "9000", "--rate", "50", "--session-id", "0"},
       {"sender", "--port", "9000", "--rate", "50", "--seed", "1", "--seed", "2"},
+      {"sender", "--port", "9000", "--rate", "50", "--seed", "1", "--seed", "1"},
       {"sender", "--port", "9000", "--rate", "50", "extra"},
+      {"sender", "--port=9000", "--rate", "50"},
       {"sender", "--host", "999.999.999.999", "--port", "45553", "--rate", "10", "--duration",
        "1"},
       {"sender", "--host", "", "--port", "45553", "--rate", "10", "--duration", "1"},
@@ -413,6 +448,7 @@ TEST(Cli, RequiredAndDefaults) {
       {"receiver", "--port", "9000", "--buffer-capacity", "1048577"},
       {"receiver", "--port", "9000", "--duration", "0"},
       {"receiver", "--port", "9000", "--session-id", "0"},
+      {"receiver", "--port", "9000", "--session-id", "1", "--session-id", "1"},
       {"receiver", "--port", "9000", "--rx-workers", "2"},
       // benchmark: numeric strictness, ranges, duplicates, unknown/not-belonging flags
       {"benchmark", "--loss", "5.555"},
@@ -444,10 +480,15 @@ TEST(Cli, RequiredAndDefaults) {
       {"benchmark", "--burst-length", "0"},
       {"benchmark", "--burst-length", "1001"},
       {"benchmark", "--loss", "1", "--loss", "2"},
+      {"benchmark", "--loss", "5", "--loss", "5"},
       {"benchmark", "--rx-workers", "2"},
       {"benchmark", "--session-id", "1"},
+      {"benchmark", "--session-id", "0"},
       {"benchmark", "--loss"},
       {"benchmark", "--loss", "--rate", "50"},
+      {"benchmark", "--"},
+      {"benchmark", "--loss=5"},
+      {"benchmark", "--help=1"},
       {"benchmark", "extra"},
       {"benchmark", "--json-out", ""},
       {"benchmark", "--csv-out", ""},
@@ -455,7 +496,10 @@ TEST(Cli, RequiredAndDefaults) {
       {"report"},
       {"report", "--input", "x", "--format", "xml"},
       {"report", "--input", "a", "--input", "b"},
+      {"report", "--input", "a", "--input", "a"},
+      {"report", "--input", "a", "--format", "table", "--format", "table"},
       {"report", "--input", "a", "--compare"},
+      {"report", "--", "--input", "a"},
   };
 
   for (const auto& args : invalid_cases) {
@@ -464,15 +508,17 @@ TEST(Cli, RequiredAndDefaults) {
     EXPECT_FALSE(result.timed_out) << describe(args, result);
     EXPECT_EQ(result.exit_code, 1) << describe(args, result);
     EXPECT_FALSE(result.err.empty()) << describe(args, result);
+    EXPECT_TRUE(result.out.empty()) << describe(args, result);
   }
 
   for (const std::vector<std::string>& args :
-       std::vector<std::vector<std::string>>{{"--help"}, {"-h"}, {"help"}}) {
+       std::vector<std::vector<std::string>>{{"--help"}}) {
     SCOPED_TRACE(describe(args, ProcessResult{}));
     const ProcessResult result = run_cli_args(args, 5000);
     EXPECT_FALSE(result.timed_out) << describe(args, result);
     EXPECT_EQ(result.exit_code, 0) << describe(args, result);
     EXPECT_TRUE(result.err.empty()) << describe(args, result);
+    expect_ascii_within_width(result.out, "global help");
     for (const char* needle : {"sender", "receiver", "benchmark", "report", "127.0.0.1",
                                "--playout-delay", "--json-out", "--csv-out", "--compare",
                                "--duration", "--session-id", "results.json", "100000",
@@ -483,7 +529,7 @@ TEST(Cli, RequiredAndDefaults) {
   }
 
   for (const std::vector<std::string>& args : std::vector<std::vector<std::string>>{
-           {"--version"}, {"-V"}}) {
+           {"--version"}}) {
     SCOPED_TRACE(describe(args, ProcessResult{}));
     const ProcessResult result = run_cli_args(args, 5000);
     EXPECT_FALSE(result.timed_out) << describe(args, result);
@@ -499,17 +545,16 @@ TEST(Cli, RequiredAndDefaults) {
   for (const CommandHelpCase& help_case : std::vector<CommandHelpCase>{
            {"sender", "--host"}, {"receiver", "--bind"}, {"benchmark", "--json-out"},
            {"report", "--input"}}) {
-    for (const std::string& flag : {std::string("--help"), std::string("-h")}) {
-      const std::vector<std::string> args = {help_case.command, flag};
-      SCOPED_TRACE(describe(args, ProcessResult{}));
-      const ProcessResult result = run_cli_args(args, 5000);
-      EXPECT_FALSE(result.timed_out) << describe(args, result);
-      EXPECT_EQ(result.exit_code, 0) << describe(args, result);
-      EXPECT_TRUE(result.err.empty()) << describe(args, result);
-      EXPECT_NE(result.out.find("jitterlab " + help_case.command), std::string::npos)
-          << describe(args, result);
-      EXPECT_NE(result.out.find(help_case.flag), std::string::npos) << describe(args, result);
-    }
+    const std::vector<std::string> args = {help_case.command, "--help"};
+    SCOPED_TRACE(describe(args, ProcessResult{}));
+    const ProcessResult result = run_cli_args(args, 5000);
+    EXPECT_FALSE(result.timed_out) << describe(args, result);
+    EXPECT_EQ(result.exit_code, 0) << describe(args, result);
+    EXPECT_TRUE(result.err.empty()) << describe(args, result);
+    expect_ascii_within_width(result.out, help_case.command + " help");
+    EXPECT_NE(result.out.find("jitterlab " + help_case.command), std::string::npos)
+        << describe(args, result);
+    EXPECT_NE(result.out.find(help_case.flag), std::string::npos) << describe(args, result);
   }
 
   // --json-out and --csv-out resolving to the same file is a usage error: no run, no files.
@@ -549,6 +594,7 @@ TEST(Cli, RequiredAndDefaults) {
   EXPECT_FALSE(path_exists(json_attempt));
 }
 
+// never-seen-red
 TEST(Cli, FourPrdCommandsFinite) {
   TempDir dir;
   ASSERT_FALSE(dir.path().empty());
@@ -570,12 +616,26 @@ TEST(Cli, FourPrdCommandsFinite) {
   EXPECT_EQ(receiver_result.exit_code, 0) << describe({}, receiver_result);
   EXPECT_NE(sender_result.out.find("424242"), std::string::npos) << sender_result.out;
   EXPECT_NE(sender_result.out.find("offered"), std::string::npos) << sender_result.out;
+  EXPECT_NE(sender_result.out.find("planned_reorder_eligible_pairs"), std::string::npos)
+      << sender_result.out;
+  expect_ascii_within_width(sender_result.out, "sender summary");
   EXPECT_NE(receiver_result.out.find("valid_datagrams"), std::string::npos)
       << receiver_result.out;
-  EXPECT_EQ(receiver_result.out.find("delivery_ratio"), std::string::npos)
+  EXPECT_NE(receiver_result.out.find("invalid_total"), std::string::npos)
+      << receiver_result.out;
+  EXPECT_EQ(receiver_result.out.find("invalid_session"), std::string::npos)
+      << receiver_result.out;
+  EXPECT_NE(receiver_result.out.find("delivered_out_of_order"), std::string::npos)
+      << receiver_result.out;
+  EXPECT_NE(receiver_result.out.find("ordered_delivery_ratio"), std::string::npos)
+      << receiver_result.out;
+  EXPECT_NE(receiver_result.out.find("stop_reason: completed"), std::string::npos)
+      << receiver_result.out;
+  EXPECT_EQ(receiver_result.out.find("wire_loss_ratio"), std::string::npos)
       << receiver_result.out;
   EXPECT_EQ(receiver_result.out.find("loss ratio"), std::string::npos)
       << receiver_result.out;
+  expect_ascii_within_width(receiver_result.out, "receiver summary");
 
   const std::string raw_json = dir.file("raw.json");
   const std::string raw_csv = dir.file("raw.csv");
@@ -642,8 +702,16 @@ TEST(Cli, FourPrdCommandsFinite) {
   EXPECT_EQ(incompatible.exit_code, 1) << describe({}, incompatible);
   EXPECT_TRUE(incompatible.out.empty()) << incompatible.out;
   EXPECT_FALSE(incompatible.err.empty());
+
+  // JSON compare must not emit compatible:false content; stdout stays empty on incompatibility.
+  const ProcessResult incompatible_json = run_cli_args(
+      {"report", "--input", raw_json, "--compare", seed8_json, "--format", "json"});
+  EXPECT_EQ(incompatible_json.exit_code, 1) << describe({}, incompatible_json);
+  EXPECT_TRUE(incompatible_json.out.empty()) << incompatible_json.out;
+  EXPECT_FALSE(incompatible_json.err.empty());
 }
 
+// never-seen-red
 TEST(Cli, ExitCodes) {
   TempDir dir;
   ASSERT_FALSE(dir.path().empty());
@@ -666,11 +734,13 @@ TEST(Cli, ExitCodes) {
   const ProcessResult usage = run_cli_args({"benchmark", "--bogus", "1"});
   EXPECT_EQ(usage.exit_code, 1) << describe({}, usage);
   EXPECT_FALSE(usage.err.empty());
+  EXPECT_TRUE(usage.out.empty()) << usage.out;
 
   const ProcessResult unreadable =
       run_cli_args({"report", "--input", dir.file("does-not-exist.json")});
   EXPECT_EQ(unreadable.exit_code, 2) << describe({}, unreadable);
   EXPECT_FALSE(unreadable.err.empty());
+  EXPECT_TRUE(unreadable.out.empty()) << unreadable.out;
 
   ASSERT_TRUE(write_file(dir.file("not-json.json"), "this is not a report"));
   const ProcessResult invalid_json =
@@ -678,6 +748,14 @@ TEST(Cli, ExitCodes) {
   EXPECT_EQ(invalid_json.exit_code, 3) << describe({}, invalid_json);
   EXPECT_FALSE(invalid_json.err.empty());
   EXPECT_TRUE(invalid_json.out.empty()) << invalid_json.out;
+
+  for (const char* format : {"json", "csv"}) {
+    const ProcessResult invalid_format = run_cli_args(
+        {"report", "--input", dir.file("not-json.json"), "--format", format});
+    EXPECT_EQ(invalid_format.exit_code, 3) << describe({}, invalid_format);
+    EXPECT_FALSE(invalid_format.err.empty());
+    EXPECT_TRUE(invalid_format.out.empty()) << invalid_format.out;
+  }
 
   ASSERT_TRUE(write_file(dir.file("empty-object.json"), "{}"));
   const ProcessResult invalid_schema =
@@ -720,13 +798,33 @@ TEST(Cli, ExitCodes) {
       run_cli_args({"report", "--input", dir.file("incomplete.json")});
   EXPECT_EQ(incomplete.exit_code, 3) << describe({}, incomplete);
   EXPECT_FALSE(incomplete.err.empty());
-  EXPECT_TRUE(incomplete.out.empty()) << incomplete.out;
+  // Table format renders the warning block for a schema-valid incomplete report.
+  EXPECT_FALSE(incomplete.out.empty()) << describe({}, incomplete);
+  EXPECT_NE(incomplete.out.find("WARNING"), std::string::npos) << incomplete.out;
+
+  for (const char* format : {"json", "csv"}) {
+    const ProcessResult incomplete_fmt = run_cli_args(
+        {"report", "--input", dir.file("incomplete.json"), "--format", format});
+    EXPECT_EQ(incomplete_fmt.exit_code, 3) << describe({}, incomplete_fmt);
+    EXPECT_FALSE(incomplete_fmt.err.empty());
+    EXPECT_TRUE(incomplete_fmt.out.empty()) << incomplete_fmt.out;
+  }
 
   const ProcessResult compare_incomplete = run_cli_args(
       {"report", "--input", dir.file("incomplete.json"), "--compare", ok_json});
   EXPECT_EQ(compare_incomplete.exit_code, 3) << describe({}, compare_incomplete);
   EXPECT_FALSE(compare_incomplete.err.empty());
-  EXPECT_TRUE(compare_incomplete.out.empty()) << compare_incomplete.out;
+  // Table compare on an incomplete input renders a warning block rather than a comparison.
+  EXPECT_FALSE(compare_incomplete.out.empty()) << describe({}, compare_incomplete);
+  EXPECT_NE(compare_incomplete.out.find("WARNING"), std::string::npos)
+      << compare_incomplete.out;
+
+  const ProcessResult compare_incomplete_json = run_cli_args(
+      {"report", "--input", dir.file("incomplete.json"), "--compare", ok_json, "--format",
+       "json"});
+  EXPECT_EQ(compare_incomplete_json.exit_code, 3) << describe({}, compare_incomplete_json);
+  EXPECT_FALSE(compare_incomplete_json.err.empty());
+  EXPECT_TRUE(compare_incomplete_json.out.empty()) << compare_incomplete_json.out;
 
   const ProcessResult write_failure = run_cli_args(
       {"benchmark", "--duration", "1", "--rate", "20", "--json-out",
@@ -737,6 +835,7 @@ TEST(Cli, ExitCodes) {
   EXPECT_FALSE(write_failure.err.empty());
 }
 
+// never-seen-red
 TEST(Cli, CompareCsvRejected) {
   const ProcessResult csv_compare = run_cli_args(
       {"report", "--input", "/tmp/opencode/cli-missing-a.json", "--compare",
@@ -744,12 +843,15 @@ TEST(Cli, CompareCsvRejected) {
       5000);
   EXPECT_EQ(csv_compare.exit_code, 1) << describe({}, csv_compare);
   EXPECT_FALSE(csv_compare.err.empty());
+  EXPECT_TRUE(csv_compare.out.empty()) << csv_compare.out;
 
   const ProcessResult csv_compare_reordered = run_cli_args(
       {"report", "--format", "csv", "--input", "/tmp/opencode/cli-missing-a.json", "--compare",
        "/tmp/opencode/cli-missing-b.json"},
       5000);
   EXPECT_EQ(csv_compare_reordered.exit_code, 1) << describe({}, csv_compare_reordered);
+  EXPECT_FALSE(csv_compare_reordered.err.empty());
+  EXPECT_TRUE(csv_compare_reordered.out.empty()) << csv_compare_reordered.out;
 
   TempDir dir;
   ASSERT_FALSE(dir.path().empty());
@@ -805,6 +907,7 @@ TEST(Cli, SenderReorderRequiresDuration) {
   }
 }
 
+// never-seen-red
 TEST(Cli, SignalCleanStop) {
   {
     UdpPortHolder holder;
@@ -820,6 +923,25 @@ TEST(Cli, SignalCleanStop) {
     EXPECT_EQ(result.exit_code, 130)
         << "term_signal=" << result.term_signal << " stderr=" << result.err;
     EXPECT_FALSE(result.out.empty());
+    expect_ascii_within_width(result.out, "sender signal summary");
+  }
+  {
+    const std::uint16_t port = free_udp_port();
+    ASSERT_NE(port, 0);
+    Child receiver = Child::spawn({"receiver", "--port", std::to_string(port)});
+    ASSERT_TRUE(receiver.valid());
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    EXPECT_TRUE(receiver.send_signal(SIGINT));
+    const ProcessResult result = receiver.wait_for(5000);
+    EXPECT_FALSE(result.timed_out) << describe({}, result);
+    EXPECT_EQ(result.exit_code, 130)
+        << "term_signal=" << result.term_signal << " stderr=" << result.err;
+    EXPECT_FALSE(result.out.empty());
+    EXPECT_NE(result.out.find("stop_reason: signal SIGINT"), std::string::npos)
+        << result.out;
+    EXPECT_NE(result.out.find("configured_duration_s: n/a"), std::string::npos)
+        << result.out;
+    expect_ascii_within_width(result.out, "receiver signal summary");
   }
   {
     TempDir dir;
@@ -860,5 +982,37 @@ TEST(Cli, SignalCleanStop) {
     EXPECT_FALSE(path_exists(unwritable_json));
     EXPECT_FALSE(result.err.empty());
     EXPECT_FALSE(result.out.empty());
+    expect_ascii_within_width(result.out, "aborted benchmark table");
   }
+}
+
+// never-seen-red
+TEST(Cli, BenchmarkDefaultJsonOut) {
+  TempDir dir;
+  ASSERT_FALSE(dir.path().empty());
+  const ProcessResult result = run_cli_args(
+      {"benchmark", "--duration", "1", "--rate", "20", "--seed", "1"}, 15000, dir.path());
+  EXPECT_FALSE(result.timed_out) << describe({}, result);
+  EXPECT_EQ(result.exit_code, 0) << describe({}, result);
+  EXPECT_TRUE(result.err.empty()) << result.err;
+  const std::string default_json = dir.file("results.json");
+  ASSERT_TRUE(path_exists(default_json));
+  const std::string text = read_file(default_json);
+  std::string status;
+  ASSERT_TRUE(json_string_value(text, "status", &status)) << text;
+  EXPECT_EQ(status, "completed") << text;
+  const ProcessResult report =
+      run_cli_args({"report", "--input", default_json, "--format", "json"});
+  EXPECT_EQ(report.exit_code, 0) << describe({}, report);
+
+  // The default --json-out is CWD-relative, so a relative --csv-out collision is a usage error.
+  TempDir collision_dir;
+  ASSERT_FALSE(collision_dir.path().empty());
+  const ProcessResult collision = run_cli_args(
+      {"benchmark", "--duration", "1", "--rate", "20", "--csv-out", "results.json"}, 5000,
+      collision_dir.path());
+  EXPECT_EQ(collision.exit_code, 1) << describe({}, collision);
+  EXPECT_FALSE(collision.err.empty());
+  EXPECT_TRUE(collision.out.empty()) << collision.out;
+  EXPECT_FALSE(path_exists(collision_dir.file("results.json")));
 }

@@ -1,11 +1,121 @@
 #include "jitterlab/runtime.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unistd.h>
 
 #include "jitterlab/protocol.hpp"
 
 namespace jitterlab {
+
+namespace {
+
+std::atomic<int> g_pending_signal{0};
+static_assert(std::atomic<int>::is_always_lock_free,
+              "signal flag must be lock-free in a signal handler");
+
+void handle_termination_signal(int sig) {
+  int expected = 0;
+  // A second signal exits immediately: the run already had a chance to unwind.
+  if (!g_pending_signal.compare_exchange_strong(expected, sig, std::memory_order_relaxed)) {
+    _exit(128 + sig);
+  }
+}
+
+bool install_one_handler(int sig, std::string* error) {
+  struct sigaction action {};
+  action.sa_handler = handle_termination_signal;
+  sigemptyset(&action.sa_mask);
+  action.sa_flags = 0;
+  if (sigaction(sig, &action, nullptr) != 0) {
+    if (error != nullptr) {
+      *error = std::string("sigaction failed: ") + std::strerror(errno);
+    }
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool install_signal_handlers(std::string* error) {
+  if (error != nullptr) {
+    error->clear();
+  }
+  struct sigaction ignore {};
+  ignore.sa_handler = SIG_IGN;
+  sigemptyset(&ignore.sa_mask);
+  ignore.sa_flags = 0;
+  if (sigaction(SIGPIPE, &ignore, nullptr) != 0) {
+    if (error != nullptr) {
+      *error = std::string("sigaction(SIGPIPE) failed: ") + std::strerror(errno);
+    }
+    return false;
+  }
+  if (!install_one_handler(SIGINT, error)) {
+    return false;
+  }
+  if (!install_one_handler(SIGTERM, error)) {
+    return false;
+  }
+  return true;
+}
+
+int pending_signal() { return g_pending_signal.load(std::memory_order_relaxed); }
+
+void reset_signal_state() { g_pending_signal.store(0, std::memory_order_relaxed); }
+
+void RunControl::request_stop() {
+  stop_.store(true, std::memory_order_release);
+  cv_.notify_all();
+}
+
+bool RunControl::stop_requested() const { return stop_.load(std::memory_order_acquire); }
+
+const std::atomic<bool>* RunControl::stop_flag() const { return &stop_; }
+
+void RunControl::wake_all() { cv_.notify_all(); }
+
+bool RunControl::wait_for(std::chrono::nanoseconds timeout) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  if (stop_.load(std::memory_order_acquire)) {
+    return true;
+  }
+  // Any notify (stop or wake_all) ends the wait early; callers recheck their own state.
+  cv_.wait_for(lock, timeout);
+  return stop_.load(std::memory_order_acquire);
+}
+
+ErrorSlot& RunControl::errors() { return errors_; }
+
+const ErrorSlot& RunControl::errors() const { return errors_; }
+
+void RunControl::set_terminal_cause(TerminalCause cause, const std::string& detail) {
+  if (cause == TerminalCause::kNone) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (terminal_cause_ != TerminalCause::kNone) {
+    return;
+  }
+  terminal_cause_ = cause;
+  terminal_detail_ = detail;
+}
+
+TerminalCause RunControl::terminal_cause() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return terminal_cause_;
+}
+
+std::string RunControl::terminal_detail() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return terminal_detail_;
+}
 
 void ErrorSlot::set(const std::string& role, const std::string& message) {
   std::lock_guard<std::mutex> lock(mutex_);

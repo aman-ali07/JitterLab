@@ -1,0 +1,19 @@
+{
+  "binary": "/tmp/opencode/jitterlab-build-release/jitterlab",
+  "binary_sha256": "365eaffeb61d55a4fd85cd2db6a0c2a855584abceff8d25d2a70b8b20a4a0a1e",
+  "cmake": "cmake version 3.28.3",
+  "cmake_build_type": "Release",
+  "compiler": "c++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0",
+  "cpu_count": 4,
+  "cpu_model": "Intel(R) Core(TM) i3-4005U CPU @ 1.70GHz",
+  "cxx": "c++",
+  "generated_utc": "2026-12-30T09:41:24Z",
+  "git_commit": "30b1175212a94885ba601322d51dc20a7194009f",
+  "git_dirty": 47,
+  "hostname": "aman-Inspiron-3542",
+  "matrix_duration_s": 5,
+  "matrix_seed": 20261229,
+  "ninja": "1.11.1",
+  "sanitize": "none",
+  "uname": "Linux 6.8.0-163-generic x86_64 GNU/Linux"
+}

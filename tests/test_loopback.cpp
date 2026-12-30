@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -36,6 +37,57 @@ ReportConfig BaseConfig() {
   config.buffer_capacity_packets = 4096;
   return config;
 }
+
+std::size_t CountProcessTasks() {
+  std::error_code error;
+  std::size_t count = 0;
+  for (std::filesystem::directory_iterator it("/proc/self/task", error), end;
+       !error && it != end; it.increment(error)) {
+    ++count;
+  }
+  return count;
+}
+
+// Samples /proc/self/task at 1 ms while a benchmark runs. The sampler thread itself is
+// included in the measured baseline so the peak delta is the benchmark worker count.
+class TaskCountSampler {
+ public:
+  TaskCountSampler()
+      : thread_([this]() {
+          started_.store(true);
+          while (!stop_.load(std::memory_order_relaxed)) {
+            const std::size_t count = CountProcessTasks();
+            std::size_t peak = peak_.load(std::memory_order_relaxed);
+            while (count > peak &&
+                   !peak_.compare_exchange_weak(peak, count, std::memory_order_relaxed)) {
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          }
+        }) {
+    while (!started_.load()) {
+      std::this_thread::yield();
+    }
+  }
+
+  ~TaskCountSampler() {
+    stop_.store(true);
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+  TaskCountSampler(const TaskCountSampler&) = delete;
+  TaskCountSampler& operator=(const TaskCountSampler&) = delete;
+
+  std::size_t peak() const { return peak_.load(); }
+  void reset_peak() { peak_.store(CountProcessTasks()); }
+
+ private:
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> started_{false};
+  std::atomic<std::size_t> peak_{0};
+  std::thread thread_;
+};
 
 std::uint16_t PickEphemeralPort() {
   std::string error;
@@ -71,6 +123,10 @@ void ExpectSenderLedger(const Report& report, const ReportConfig& config) {
   EXPECT_LE(traffic.send_attempts, traffic.offered);
   EXPECT_LE(traffic.sent_ok, traffic.send_attempts);
   EXPECT_LE(traffic.sent_ok, traffic.offered);
+  // never-seen-red
+  EXPECT_EQ(traffic.planned_reorder_eligible_pairs,
+            (traffic.offered - traffic.planned_loss_drops - traffic.planned_burst_drops) / 2);
+  EXPECT_LE(traffic.planned_reorder_pairs, traffic.planned_reorder_eligible_pairs);
 }
 
 // Receiver accounting identities; completion checks only apply to completed reports.
@@ -78,8 +134,8 @@ void ExpectReceiverLedger(const Report& report) {
   const ReportReceiver& rx = report.receiver;
   EXPECT_EQ(rx.datagrams_total,
             rx.invalid_short + rx.invalid_magic + rx.invalid_version + rx.invalid_flags +
-                rx.invalid_session + rx.invalid_oversized + rx.invalid_payload_size +
-                rx.foreign_session + rx.valid_datagrams);
+                rx.invalid_oversized + rx.invalid_payload_size + rx.foreign_session +
+                rx.valid_datagrams);
   EXPECT_EQ(rx.valid_datagrams,
             rx.unique_arrivals + rx.duplicates + rx.stale_outside_window);
   EXPECT_LE(rx.unique_arrivals, report.traffic.sent_ok);
@@ -113,6 +169,20 @@ void ExpectRawLedger(const Report& report) {
   EXPECT_EQ(report.delivery.expired_missing, 0u);
   EXPECT_EQ(report.delivery.admission_drops, 0u);
   EXPECT_EQ(report.receiver.admission_drops, 0u);
+  // Raw delivery order is unique arrival order.
+  // never-seen-red
+  EXPECT_EQ(report.delivery.delivered_out_of_order, report.receiver.out_of_order);
+  EXPECT_LE(report.delivery.delivered_out_of_order, report.delivery.delivered);
+  if (report.delivery.delivered == 0) {
+    EXPECT_FALSE(report.delivery.ordered_delivery_ratio.has_value());
+  } else {
+    ASSERT_TRUE(report.delivery.ordered_delivery_ratio.has_value());
+    EXPECT_NEAR(*report.delivery.ordered_delivery_ratio,
+                static_cast<double>(report.delivery.delivered -
+                                    report.delivery.delivered_out_of_order) /
+                    static_cast<double>(report.delivery.delivered),
+                5.1e-7);
+  }
 }
 
 void ExpectBufferedLedger(const Report& report) {
@@ -128,6 +198,17 @@ void ExpectBufferedLedger(const Report& report) {
   EXPECT_EQ(report.delivery.late_dropped, *report.buffer.late_dropped);
   EXPECT_EQ(report.delivery.buffer_overflow_dropped, *report.buffer.overflow_dropped);
   EXPECT_EQ(report.delivery.expired_missing, *report.buffer.expired_missing);
+
+  // Buffered deliveries leave the buffer in increasing sequence order.
+  // never-seen-red
+  EXPECT_EQ(report.delivery.delivered_out_of_order, 0u);
+  EXPECT_LE(report.delivery.delivered_out_of_order, report.delivery.delivered);
+  if (report.delivery.delivered == 0) {
+    EXPECT_FALSE(report.delivery.ordered_delivery_ratio.has_value());
+  } else {
+    ASSERT_TRUE(report.delivery.ordered_delivery_ratio.has_value());
+    EXPECT_DOUBLE_EQ(*report.delivery.ordered_delivery_ratio, 1.0);
+  }
 
   const std::uint64_t residual =
       report.status == "completed" ? 0u : *report.buffer.occupancy_end_packets;
@@ -330,7 +411,6 @@ TEST(Loopback, MalformedPacketsSeparated) {
   EXPECT_EQ(summary.invalid_version, 1u);
   EXPECT_EQ(summary.invalid_flags, 1u);
   EXPECT_EQ(summary.invalid_oversized, 1u);
-  EXPECT_EQ(summary.invalid_session, 0u);
   EXPECT_EQ(summary.foreign_session, 1u);
   EXPECT_LE(summary.valid_datagrams, 10u);
   EXPECT_EQ(summary.valid_datagrams,
@@ -339,9 +419,9 @@ TEST(Loopback, MalformedPacketsSeparated) {
   EXPECT_EQ(summary.delivered, summary.unique_arrivals);
   EXPECT_EQ(summary.datagrams_total,
             summary.invalid_short + summary.invalid_magic + summary.invalid_version +
-                summary.invalid_flags + summary.invalid_session +
-                summary.invalid_oversized + summary.invalid_payload_size +
-                summary.foreign_session + summary.valid_datagrams);
+                summary.invalid_flags + summary.invalid_oversized +
+                summary.invalid_payload_size + summary.foreign_session +
+                summary.valid_datagrams);
 }
 
 TEST(Loopback, InducedLossObserved) {
@@ -529,6 +609,36 @@ TEST(Loopback, RawTopologyThreads) {
   }
 }
 
+TEST(Loopback, ThreadCountOracle) {
+  // never-seen-red: added as an independent OS task-count oracle after the runtime
+  // thread ownership/readiness work; catalogued in docs/TESTING.md.
+  ASSERT_TRUE(std::filesystem::exists("/proc/self/task"));
+  TaskCountSampler sampler;
+  const std::size_t baseline = CountProcessTasks();
+  ASSERT_GE(baseline, 2u);  // main test thread + sampler thread
+
+  ReportConfig raw = BaseConfig();
+  raw.rate_pps = 100;
+  raw.duration_s = 1;
+  raw.playout_delay_ns = 0;
+  const BenchmarkRun raw_run = run_benchmark(raw);
+  ASSERT_FALSE(raw_run.runtime_error) << raw_run.error;
+  EXPECT_EQ(raw_run.report.threading.topology, "raw");
+  EXPECT_EQ(raw_run.report.threading.thread_count, 3u);
+  ASSERT_GT(sampler.peak(), baseline);
+  EXPECT_EQ(sampler.peak() - baseline, raw_run.report.threading.thread_count);
+
+  sampler.reset_peak();
+  ReportConfig buffered = raw;
+  buffered.playout_delay_ns = 20ULL * 1000000ULL;
+  const BenchmarkRun buffered_run = run_benchmark(buffered);
+  ASSERT_FALSE(buffered_run.runtime_error) << buffered_run.error;
+  EXPECT_EQ(buffered_run.report.threading.topology, "buffered");
+  EXPECT_EQ(buffered_run.report.threading.thread_count, 4u);
+  ASSERT_GT(sampler.peak(), baseline);
+  EXPECT_EQ(sampler.peak() - baseline, buffered_run.report.threading.thread_count);
+}
+
 TEST(Loopback, ReorderPlanAccounting) {
   ReportConfig config = BaseConfig();
   config.rate_pps = 300;
@@ -549,6 +659,41 @@ TEST(Loopback, ReorderPlanAccounting) {
   ExpectReceiverLedger(report);
   ExpectRawLedger(report);
   ExpectWireTelemetry(report);
+}
+
+TEST(Loopback, InducedReorderObserved) {
+  ReportConfig raw = BaseConfig();
+  raw.rate_pps = 200;
+  raw.duration_s = 1;
+  raw.payload_bytes = 64;
+  raw.seed = 7;
+  raw.reorder_bp = 10000;
+  raw.playout_delay_ns = 0;
+  const BenchmarkRun raw_run = run_benchmark(raw);
+  ASSERT_FALSE(raw_run.runtime_error) << raw_run.error;
+  const Report& raw_report = raw_run.report;
+  EXPECT_EQ(raw_report.threading.topology, "raw");
+  EXPECT_EQ(raw_report.traffic.planned_reorder_eligible_pairs, 100u);
+  EXPECT_EQ(raw_report.traffic.planned_reorder_pairs, 100u);
+  EXPECT_GT(raw_report.receiver.out_of_order, 0u);
+  EXPECT_EQ(raw_report.delivery.delivered_out_of_order,
+            raw_report.receiver.out_of_order);
+  ASSERT_TRUE(raw_report.delivery.ordered_delivery_ratio.has_value());
+  EXPECT_LT(*raw_report.delivery.ordered_delivery_ratio, 1.0);
+  EXPECT_TRUE(validate_report(raw_report).empty());
+
+  ReportConfig buffered = raw;
+  buffered.playout_delay_ns = 20ULL * 1000000ULL;
+  const BenchmarkRun buffered_run = run_benchmark(buffered);
+  ASSERT_FALSE(buffered_run.runtime_error) << buffered_run.error;
+  const Report& buffered_report = buffered_run.report;
+  EXPECT_EQ(buffered_report.threading.topology, "buffered");
+  EXPECT_EQ(buffered_report.traffic.planned_reorder_pairs, 100u);
+  EXPECT_GT(buffered_report.receiver.out_of_order, 0u);
+  EXPECT_EQ(buffered_report.delivery.delivered_out_of_order, 0u);
+  ASSERT_TRUE(buffered_report.delivery.ordered_delivery_ratio.has_value());
+  EXPECT_DOUBLE_EQ(*buffered_report.delivery.ordered_delivery_ratio, 1.0);
+  EXPECT_TRUE(validate_report(buffered_report).empty());
 }
 
 TEST(Loopback, ReportAgreesWithLedgers) {
@@ -586,10 +731,15 @@ TEST(Loopback, ReportAgreesWithLedgers) {
   EXPECT_EQ(parsed.report.traffic.offered, report.traffic.offered);
   EXPECT_EQ(parsed.report.traffic.planned_loss_drops, report.traffic.planned_loss_drops);
   EXPECT_EQ(parsed.report.traffic.planned_burst_drops, report.traffic.planned_burst_drops);
+  // never-seen-red
+  EXPECT_EQ(parsed.report.traffic.planned_reorder_eligible_pairs,
+            report.traffic.planned_reorder_eligible_pairs);
   EXPECT_EQ(parsed.report.traffic.planned_reorder_pairs,
             report.traffic.planned_reorder_pairs);
   EXPECT_EQ(parsed.report.receiver.unique_arrivals, report.receiver.unique_arrivals);
   EXPECT_EQ(parsed.report.delivery.delivered, report.delivery.delivered);
+  EXPECT_EQ(parsed.report.delivery.delivered_out_of_order,
+            report.delivery.delivered_out_of_order);
   EXPECT_EQ(parsed.report.delivery.lost, report.delivery.lost);
 
   // Same seed reproduces the planned impairment counts exactly.

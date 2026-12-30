@@ -12,6 +12,7 @@
 
 #include "jitterlab/impairment.hpp"
 #include "jitterlab/report.hpp"
+#include "jitterlab/transport.hpp"
 
 namespace jitterlab {
 
@@ -84,6 +85,8 @@ class BoundedQueue {
     not_empty_.notify_all();
   }
 
+  void wake_all() { not_empty_.notify_all(); }
+
   bool closed() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return closed_;
@@ -104,6 +107,51 @@ class BoundedQueue {
   bool closed_ = false;
 };
 
+// Process-wide SIGINT/SIGTERM handling. The signal handler only writes a lock-free flag
+// and ignores SIGPIPE; a second signal calls _exit(128 + sig). The orchestrator polls
+// pending_signal() and owns a RunControl; workers only read the stop flag.
+bool install_signal_handlers(std::string* error = nullptr);
+int pending_signal();  // 0 when no signal has been received
+void reset_signal_state();  // test seam only
+
+// First terminal cause wins for a benchmark/sender/receiver run.
+enum class TerminalCause {
+  kNone,
+  kCompleted,
+  kCancelled,
+  kSignal,
+  kRuntimeError,
+};
+
+// Single orchestrator-owned run control. Worker threads share only the immutable stop flag;
+// all mutable cause/error state is guarded here. Waiters use bounded <=5 ms polls and the
+// orchestrator calls wake_all() on stop.
+class RunControl {
+ public:
+  void request_stop();
+  bool stop_requested() const;
+  const std::atomic<bool>* stop_flag() const;
+  void wake_all();
+  // Waits up to timeout for a wake; returns stop_requested(). Callers recheck their own
+  // state after waking.
+  bool wait_for(std::chrono::nanoseconds timeout);
+
+  ErrorSlot& errors();
+  const ErrorSlot& errors() const;
+
+  void set_terminal_cause(TerminalCause cause, const std::string& detail = std::string());
+  TerminalCause terminal_cause() const;
+  std::string terminal_detail() const;
+
+ private:
+  std::atomic<bool> stop_{false};
+  ErrorSlot errors_;
+  mutable std::mutex mutex_;
+  std::condition_variable cv_;
+  TerminalCause terminal_cause_ = TerminalCause::kNone;
+  std::string terminal_detail_;
+};
+
 bool validate_benchmark_config(const ReportConfig& config, std::string* error = nullptr);
 
 struct BenchmarkRun {
@@ -116,7 +164,8 @@ struct BenchmarkRun {
 // 3 worker threads (raw) or 4 worker threads (buffered playout). On cancellation the partial
 // report is marked aborted; otherwise it is completed or incomplete based on accounting checks.
 BenchmarkRun run_benchmark(const ReportConfig& config,
-                           const std::atomic<bool>* cancel = nullptr);
+                           const std::atomic<bool>* cancel = nullptr,
+                           RunControl* control = nullptr);
 
 struct SenderConfig {
   std::string host = "127.0.0.1";
@@ -132,6 +181,7 @@ struct SenderSummary {
   std::uint64_t offered = 0;
   std::uint64_t planned_loss_drops = 0;
   std::uint64_t planned_burst_drops = 0;
+  std::uint64_t planned_reorder_eligible_pairs = 0;
   std::uint64_t planned_reorder_pairs = 0;
   std::uint64_t send_attempts = 0;
   std::uint64_t sent_ok = 0;
@@ -149,7 +199,9 @@ struct SenderRun {
   SenderSummary summary;
 };
 
-SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel = nullptr);
+// raw_socket may be a caller-owned (orchestrator-owned) socket; null opens a private one.
+SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel = nullptr,
+                     UdpSocket* raw_socket = nullptr);
 
 struct ReceiverConfig {
   std::string bind_host = "127.0.0.1";
@@ -170,7 +222,6 @@ struct ReceiverSummary {
   std::uint64_t invalid_magic = 0;
   std::uint64_t invalid_version = 0;
   std::uint64_t invalid_flags = 0;
-  std::uint64_t invalid_session = 0;
   std::uint64_t invalid_oversized = 0;
   std::uint64_t invalid_payload_size = 0;
   std::uint64_t foreign_session = 0;
@@ -183,6 +234,8 @@ struct ReceiverSummary {
   std::uint64_t clock_violations = 0;
 
   std::uint64_t delivered = 0;
+  std::uint64_t delivered_out_of_order = 0;
+  std::optional<double> ordered_delivery_ratio;
   std::uint64_t buffer_admitted = 0;
   std::uint64_t buffer_late_dropped = 0;
   std::uint64_t buffer_overflow_dropped = 0;

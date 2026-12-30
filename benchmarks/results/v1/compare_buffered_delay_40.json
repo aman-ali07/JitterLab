@@ -4,7 +4,7 @@
   "status": "completed",
   "config": {
     "rate_pps": 1000,
-    "duration_s": 15,
+    "duration_s": 5,
     "payload_bytes": 256,
     "seed": 20261229,
     "loss_bp": 500,
@@ -25,106 +25,98 @@
     "protocol_version": 1,
     "model_version": 1
   },
-  "environment": {
-    "os": "Linux",
-    "kernel": "6.8.0-163-generic",
-    "arch": "x86_64",
-    "logical_cpus": 4,
-    "compiler": "13.3.0",
-    "build_type": "Release",
-    "sanitizers": "none"
-  },
   "threading": {
     "topology": "buffered",
     "thread_count": 4
   },
   "traffic": {
-    "offered": 15000,
-    "planned_loss_drops": 778,
+    "offered": 5000,
+    "planned_loss_drops": 256,
     "planned_burst_drops": 0,
-    "planned_reorder_pairs": 742,
-    "send_attempts": 14222,
-    "sent_ok": 14222,
+    "planned_reorder_eligible_pairs": 2372,
+    "planned_reorder_pairs": 224,
+    "send_attempts": 4744,
+    "sent_ok": 4744,
     "send_errors": 0,
-    "scheduler_late_sends": 14222,
-    "scheduler_lateness_mean_ns": 79669.161862,
-    "scheduler_lateness_max_ns": 6928423
+    "scheduler_late_sends": 4744,
+    "scheduler_lateness_mean_ns": 202200.720489,
+    "scheduler_lateness_max_ns": 7461134
   },
   "receiver": {
-    "datagrams_total": 14222,
+    "datagrams_total": 4744,
     "invalid_short": 0,
     "invalid_magic": 0,
     "invalid_version": 0,
     "invalid_flags": 0,
-    "invalid_session": 0,
     "invalid_oversized": 0,
     "invalid_payload_size": 0,
     "foreign_session": 0,
-    "valid_datagrams": 14222,
-    "unique_arrivals": 14222,
+    "valid_datagrams": 4744,
+    "unique_arrivals": 4744,
     "duplicates": 0,
-    "out_of_order": 10129,
+    "out_of_order": 3356,
     "stale_outside_window": 0,
     "admission_drops": 0,
     "clock_violations": 0
   },
   "delivery": {
-    "delivered": 14222,
+    "delivered": 4744,
     "lost": 0,
-    "expired_missing": 778,
+    "expired_missing": 256,
     "late_dropped": 0,
     "buffer_overflow_dropped": 0,
     "admission_drops": 0,
+    "delivered_out_of_order": 0,
+    "ordered_delivery_ratio": 1.000000,
     "wire_loss_ratio": 0.000000,
     "wire_delivery_ratio": 1.000000,
-    "offered_loss_ratio": 0.051867,
-    "delivery_ratio": 0.948133
+    "offered_loss_ratio": 0.051200,
+    "delivery_ratio": 0.948800
   },
   "latency": {
     "unit": "ns",
     "percentiles_valid": true,
-    "wire_samples": 14222,
-    "wire_mean": 10202328.436929,
-    "wire_p50": 10269926,
-    "wire_p95": 19053756,
-    "wire_p99": 19915869,
-    "wire_max": 21984119,
-    "delivery_samples": 14222,
-    "delivery_mean": 43992804.584587,
-    "delivery_p50": 43994392,
-    "delivery_p95": 44027333,
-    "delivery_p99": 44072756,
-    "delivery_max": 44084139
+    "wire_samples": 4744,
+    "wire_mean": 10268481.020236,
+    "wire_p50": 10299103,
+    "wire_p95": 19164642,
+    "wire_p99": 20454168,
+    "wire_max": 24741321,
+    "delivery_samples": 4744,
+    "delivery_mean": 43971579.683811,
+    "delivery_p50": 44095618,
+    "delivery_p95": 44138245,
+    "delivery_p99": 44165096,
+    "delivery_max": 44172833
   },
   "jitter": {
     "unit": "ns",
-    "samples": 14221,
-    "wire_smoothed": 6036009
+    "samples": 4743,
+    "wire_smoothed": 6244766
   },
   "throughput": {
-    "window_s": 15,
-    "sent_payload_bytes_per_s": 242722.133333,
-    "delivered_payload_bytes_per_s": 242722.133333,
-    "sent_packets_per_s": 948.133333,
-    "delivered_packets_per_s": 948.133333
+    "window_s": 5,
+    "sent_payload_bytes_per_s": 242892.800000,
+    "delivered_payload_bytes_per_s": 242892.800000,
+    "sent_packets_per_s": 948.800000,
+    "delivered_packets_per_s": 948.800000
   },
   "buffer": {
     "enabled": true,
     "capacity_packets": 4096,
     "playout_delay_ns": 40000000,
-    "admitted": 14222,
-    "delivered": 14222,
+    "admitted": 4744,
+    "delivered": 4744,
     "late_dropped": 0,
     "overflow_dropped": 0,
-    "expired_missing": 778,
+    "expired_missing": 256,
     "occupancy_peak_packets": 40,
-    "occupancy_mean_packets": 31.954793,
+    "occupancy_mean_packets": 31.729759,
     "occupancy_end_packets": 0
   },
   "completeness": {
     "all_offers_resolved": true,
     "stats_queue_overflow": false,
-    "percentiles_valid": true,
     "checks": []
   }
 }

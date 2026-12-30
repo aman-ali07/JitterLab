@@ -91,17 +91,38 @@ struct JitterBuffer::Impl {
   }
 
   // Integrates the previous occupancy count through event_time and applies new_count.
+  // The mean interval runs from the first actual admission to the first time occupancy
+  // reaches zero; after that it is frozen, so later refills only update peak/current/end.
   // Callers guarantee nondecreasing event times; clamp defensively so the integral never
   // regresses if internal release timestamps precede the latest recorded arrival.
   void update_occupancy(std::uint64_t new_count, std::uint64_t event_time) {
-    if (stats.has_active_interval && event_time < occupancy_last_update_ns) {
-      event_time = occupancy_last_update_ns;
-    }
     if (!stats.has_active_interval) {
       stats.has_active_interval = true;
       stats.first_active_ns = event_time;
       occupancy_last_update_ns = event_time;
-    } else if (event_time > occupancy_last_update_ns) {
+      current_occupancy = new_count;
+      stats.occupancy_end_packets = new_count;
+      if (new_count > stats.occupancy_peak_packets) {
+        stats.occupancy_peak_packets = new_count;
+      }
+      if (new_count == 0) {
+        stats.last_active_ns = event_time;
+        interval_frozen = true;
+      }
+      return;
+    }
+    if (interval_frozen) {
+      current_occupancy = new_count;
+      stats.occupancy_end_packets = new_count;
+      if (new_count > stats.occupancy_peak_packets) {
+        stats.occupancy_peak_packets = new_count;
+      }
+      return;
+    }
+    if (event_time < occupancy_last_update_ns) {
+      event_time = occupancy_last_update_ns;
+    }
+    if (event_time > occupancy_last_update_ns) {
       const u128 delta = static_cast<u128>(current_occupancy) *
                          static_cast<u128>(event_time - occupancy_last_update_ns);
       stats.occupancy_integral_packet_ns = clamp_to_u64(
@@ -114,8 +135,9 @@ struct JitterBuffer::Impl {
       stats.occupancy_peak_packets = new_count;
     }
     if (new_count == 0) {
-      // Drain completion for occupancy purposes: the delivery time that emptied the buffer.
-      stats.last_active_ns = event_time;
+      // First emptying release completes the occupancy mean interval.
+      stats.last_active_ns = occupancy_last_update_ns;
+      interval_frozen = true;
     }
   }
 
@@ -156,6 +178,8 @@ struct JitterBuffer::Impl {
     }
     anchor_seq = lowest;
     next_seq = lowest;
+    observed_highest_index = 0;
+    bool have_observed = false;
     for (const auto& item : pending) {
       const std::int32_t relative = seq_diff(item.first, lowest);
       if (relative < 0) {
@@ -163,7 +187,12 @@ struct JitterBuffer::Impl {
         // skip defensively rather than placing an out-of-window entry.
         continue;
       }
-      held.emplace(static_cast<std::uint64_t>(relative), item.second);
+      const std::uint64_t index = static_cast<std::uint64_t>(relative);
+      held.emplace(index, item.second);
+      if (!have_observed || index > observed_highest_index) {
+        observed_highest_index = index;
+        have_observed = true;
+      }
     }
     pending.clear();
     anchored = true;
@@ -177,6 +206,21 @@ struct JitterBuffer::Impl {
       establish_anchor();
     }
 
+    // Unified expiry bound: known offered range when configured, otherwise the highest
+    // sequence observed so far (observed frontier, exclusive = highest + 1). Idle time
+    // never invents trailing missing sequences past the frontier.
+    std::uint64_t bound_exclusive = 0;
+    if (config.known_end_sequence_exclusive != 0) {
+      const std::int32_t end_relative =
+          seq_diff(config.known_end_sequence_exclusive, anchor_seq);
+      if (end_relative <= 0) {
+        return;
+      }
+      bound_exclusive = static_cast<std::uint64_t>(end_relative);
+    } else {
+      bound_exclusive = observed_highest_index + 1;
+    }
+
     for (;;) {
       const std::int32_t next_relative = seq_diff(next_seq, anchor_seq);
       if (next_relative < 0) {
@@ -184,20 +228,8 @@ struct JitterBuffer::Impl {
         return;
       }
       const std::uint64_t next_index = static_cast<std::uint64_t>(next_relative);
-
-      // Known offered range cap: never expire or release beyond known_end_sequence_exclusive.
-      const bool has_known_end = config.known_end_sequence_exclusive != 0;
-      std::uint64_t known_end_index = 0;
-      if (has_known_end) {
-        const std::int32_t end_relative =
-            seq_diff(config.known_end_sequence_exclusive, anchor_seq);
-        if (end_relative <= 0) {
-          return;
-        }
-        known_end_index = static_cast<std::uint64_t>(end_relative);
-        if (next_index >= known_end_index) {
-          return;
-        }
+      if (next_index >= bound_exclusive) {
+        return;
       }
 
       if (held.empty()) {
@@ -205,8 +237,8 @@ struct JitterBuffer::Impl {
         if (!due_max_index(now_ns, max_index)) {
           return;
         }
-        if (has_known_end && max_index >= known_end_index) {
-          max_index = known_end_index - 1;
+        if (max_index >= bound_exclusive) {
+          max_index = bound_exclusive - 1;
         }
         if (max_index < next_index) {
           return;
@@ -248,8 +280,8 @@ struct JitterBuffer::Impl {
         return;
       }
       std::uint64_t gap_limit = head_index - 1;
-      if (has_known_end && gap_limit >= known_end_index) {
-        gap_limit = known_end_index - 1;
+      if (gap_limit >= bound_exclusive) {
+        gap_limit = bound_exclusive - 1;
       }
       const std::uint64_t gap_end = std::min(max_index, gap_limit);
       if (gap_end < next_index) {
@@ -266,13 +298,11 @@ struct JitterBuffer::Impl {
     // admitted counts every unique arrival reaching the buffer, including later rejects.
     ++stats.admitted;
 
-    // Process deadlines strictly before arrival_ns first: arrivals at t_recv == deadline are
-    // on time. When unanchored, this also anchors from pre-release packets when the arrival is
-    // strictly after anchor release, so that arrival cannot join anchor selection. An arrival
-    // exactly at anchor release is not anchored by before_arrival (release - 1) and joins
-    // pending before advance(arrival_ns) establishes the anchor.
-    const std::uint64_t before_arrival = arrival_ns == 0 ? 0 : arrival_ns - 1;
-    advance(before_arrival, out);
+    // Deadlines are processed through arrival_ns before the arrival itself, so an arrival
+    // at t_recv == its deadline is late (or duplicate), never admitted. When unanchored,
+    // this also anchors from pre-release packets before an arrival at/after release, which
+    // is therefore excluded from anchor selection (half-open initial window).
+    advance(arrival_ns, out);
 
     if (anchored) {
       if (seq_diff(sequence, next_seq) < 0) {
@@ -289,7 +319,7 @@ struct JitterBuffer::Impl {
         append_rejected(BufferEventKind::kLateDropped, sequence, token, arrival_ns, out);
         return;
       }
-      if (arrival_ns > deadline(index)) {
+      if (arrival_ns >= deadline(index)) {
         append_rejected(BufferEventKind::kLateDropped, sequence, token, arrival_ns, out);
         return;
       }
@@ -298,15 +328,15 @@ struct JitterBuffer::Impl {
         return;
       }
       held.emplace(index, Entry{token});
+      if (index > observed_highest_index) {
+        observed_highest_index = index;
+      }
       update_occupancy(held.size(), arrival_ns);
-      // Anything now due at arrival_ns (including this packet at its own deadline) is released.
-      advance(arrival_ns, out);
       return;
     }
 
-    // Still unanchored (arrival <= anchor release or no pending): check pending state, add
-    // this arrival, then advance at arrival_ns so an anchor established at exactly its
-    // release time includes this arrival.
+    // Still unanchored (before anchor release, or first pending arrival): rejected
+    // arrivals leave pending untouched.
     if (pending.find(sequence) != pending.end()) {
       append_rejected(BufferEventKind::kLateDropped, sequence, token, arrival_ns, out);
       return;
@@ -321,7 +351,6 @@ struct JitterBuffer::Impl {
     }
     pending.emplace(sequence, Entry{token});
     update_occupancy(pending.size(), arrival_ns);
-    advance(arrival_ns, out);
   }
 
   void drain_known(std::uint32_t end_sequence_exclusive, std::uint64_t now_ns,
@@ -403,6 +432,10 @@ struct JitterBuffer::Impl {
   std::uint64_t anchor_time_ns = 0;
   std::uint64_t occupancy_last_update_ns = 0;
   std::uint64_t current_occupancy = 0;
+  // Highest relative index observed (accepted unique) since anchoring; bounds expiry
+  // when no known_end_sequence_exclusive is configured.
+  std::uint64_t observed_highest_index = 0;
+  bool interval_frozen = false;
 
   // Before the anchor is established, arrivals are held keyed by raw sequence.
   std::unordered_map<std::uint32_t, Entry> pending;

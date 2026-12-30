@@ -62,7 +62,7 @@ bool random_nonzero_u64(std::uint64_t* value_out, std::string* error) {
 bool wait_until_ns(const Clock& clock, std::uint64_t target_ns,
                    const std::atomic<bool>* cancel) {
   for (;;) {
-    if (cancel != nullptr && cancel->load()) {
+    if ((cancel != nullptr && cancel->load())) {
       return false;
     }
     const std::uint64_t now = clock.now_ns();
@@ -118,9 +118,29 @@ bool validate_sender_config(const SenderConfig& config, std::string* error) {
   return true;
 }
 
+__extension__ typedef unsigned __int128 u128;
+
+std::optional<double> lateness_mean_rational(u128 sum_ns, std::uint64_t attempts) {
+  if (attempts == 0) {
+    return std::nullopt;
+  }
+  // Exact mean rounded half away from zero to 6 decimal places.
+  const u128 scaled_numerator = sum_ns * 1000000u;
+  u128 scaled = scaled_numerator / attempts;
+  const u128 remainder = scaled_numerator % attempts;
+  if (remainder * 2u >= attempts) {
+    ++scaled;
+  }
+  if (scaled == 0) {
+    return 0.0;
+  }
+  return static_cast<double>(scaled) / 1000000.0;
+}
+
 }  // namespace
 
-SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel) {
+SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel,
+                     UdpSocket* raw_socket) {
   SenderRun run;
   std::string config_error;
   if (!validate_sender_config(config, &config_error)) {
@@ -141,13 +161,17 @@ SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel
     }
   }
 
-  std::string socket_error;
-  std::unique_ptr<UdpSocket> socket =
-      UdpSocket::sender_ipv4(config.host, config.port, &socket_error);
+  std::unique_ptr<UdpSocket> owned_socket;
+  UdpSocket* socket = raw_socket;
   if (socket == nullptr) {
-    run.runtime_error = true;
-    run.error = "sender socket: " + socket_error;
-    return run;
+    std::string socket_error;
+    owned_socket = UdpSocket::sender_ipv4(config.host, config.port, &socket_error);
+    if (owned_socket == nullptr) {
+      run.runtime_error = true;
+      run.error = "sender socket: " + socket_error;
+      return run;
+    }
+    socket = owned_socket.get();
   }
 
   SystemClock clock;
@@ -169,6 +193,28 @@ SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel
       return run;
     }
     run.summary.planned_reorder_pairs = plan.reorder_pairs.size();
+    run.summary.planned_reorder_eligible_pairs = plan.surviving / 2;
+  } else {
+    // Streaming runs have no finite plan; reorder is rejected by config validation.
+    run.summary.planned_reorder_eligible_pairs = 0;
+    run.summary.planned_reorder_pairs = 0;
+  }
+
+  // Derived drain deadline for finite runs: all surviving packets must be released by
+  // start + max due offset + 5 s; otherwise the run reports a runtime error rather than hang.
+  constexpr std::uint64_t kSenderDrainMarginNs = 5000000000ULL;
+  std::uint64_t max_due_offset_ns = 0;
+  if (finite) {
+    bool have_survivor = false;
+    for (const PlannedPacket& planned : plan.packets) {
+      if (planned.survives()) {
+        max_due_offset_ns = std::max(max_due_offset_ns, planned.due_offset_ns);
+        have_survivor = true;
+      }
+    }
+    if (!have_survivor && !plan.packets.empty()) {
+      max_due_offset_ns = plan.packets.back().slot_offset_ns;
+    }
   }
 
   std::uint64_t burst_remaining = 0;
@@ -178,7 +224,8 @@ SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel
   bool runtime_error = false;
   std::string error;
   bool interrupted = false;
-  long double lateness_sum = 0.0L;
+  u128 lateness_sum = 0;
+  std::uint64_t sender_deadline_ns = 0;
 
   try {
     std::vector<std::uint8_t> packet_buffer(kHeaderSize + config.payload_bytes);
@@ -202,7 +249,7 @@ SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel
       // Retry EAGAIN without counting an attempt; each real attempt measures
       // lateness at its own send point (IMPAIRMENT §1 t_send).
       for (;;) {
-        if (cancel != nullptr && cancel->load()) {
+        if ((cancel != nullptr && cancel->load())) {
           interrupted = true;
           return;
         }
@@ -230,7 +277,7 @@ SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel
             send_time > pending.due_ns ? send_time - pending.due_ns : 0;
         if (lateness > 0) {
           ++run.summary.scheduler_late_sends;
-          lateness_sum += static_cast<long double>(lateness);
+          lateness_sum += static_cast<u128>(lateness);
           if (!run.summary.scheduler_lateness_max_ns.has_value() ||
               lateness > *run.summary.scheduler_lateness_max_ns) {
             run.summary.scheduler_lateness_max_ns = lateness;
@@ -280,13 +327,88 @@ SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel
 
     // The epoch is captured immediately before scheduling; plan offsets stay relative.
     const std::uint64_t start_ns = clock.now_ns();
+    sender_deadline_ns =
+        finite ? start_ns + max_due_offset_ns + kSenderDrainMarginNs : 0;
     std::uint64_t next_index = 0;
     for (;;) {
-      if (cancel != nullptr && cancel->load()) {
+      if ((cancel != nullptr && cancel->load())) {
         interrupted = true;
         break;
       }
+      if (finite && clock.now_ns() > sender_deadline_ns) {
+        runtime_error = true;
+        if (error.empty()) {
+          error = "sender drain deadline exceeded";
+        }
+        break;
+      }
       std::uint64_t now = clock.now_ns();
+      const bool have_offer = finite ? (next_index < offered_count) : true;
+      if (have_offer) {
+        const std::uint64_t slot =
+            finite
+                ? start_ns +
+                      plan.packets[static_cast<std::size_t>(next_index)].slot_offset_ns
+                : offer_slot_ns(start_ns, next_index, params.rate_pps);
+        // Offers at or before now are constructed before draining due packets. At equal
+        // timestamps this preserves planned release order: an inverted pair member is
+        // offered at its slot before the earlier member's delayed due time is drained.
+        if (slot <= now) {
+          if (finite) {
+            const PlannedPacket& planned =
+                plan.packets[static_cast<std::size_t>(next_index)];
+            ++run.summary.offered;
+            if (planned.drop == DropKind::kLoss) {
+              ++run.summary.planned_loss_drops;
+            } else if (planned.drop == DropKind::kBurst) {
+              ++run.summary.planned_burst_drops;
+            } else {
+              PendingPacket packet;
+              packet.due_ns = start_ns + planned.due_offset_ns;
+              packet.sequence = planned.sequence;
+              packet.tx_time_ns = clock.now_ns();
+              heap.push(packet);
+            }
+          } else {
+            const std::uint32_t sequence =
+                static_cast<std::uint32_t>(next_index & 0xFFFFFFFFULL);
+            DropKind drop = DropKind::kNone;
+            if (burst_remaining > 0) {
+              drop = DropKind::kBurst;
+              --burst_remaining;
+            } else if (draw(params.seed, Purpose::kBurst, next_index) % 10000ULL <
+                       params.burst_loss_bp) {
+              drop = DropKind::kBurst;
+              burst_remaining = params.burst_length > 0 ? params.burst_length - 1 : 0;
+            } else if (draw(params.seed, Purpose::kLoss, next_index) % 10000ULL <
+                       params.loss_bp) {
+              drop = DropKind::kLoss;
+            }
+            ++run.summary.offered;
+            if (drop == DropKind::kLoss) {
+              ++run.summary.planned_loss_drops;
+            } else if (drop == DropKind::kBurst) {
+              ++run.summary.planned_burst_drops;
+            } else {
+              const std::uint64_t jitter_offset =
+                  params.jitter_ns == 0
+                      ? 0
+                      : draw(params.seed, Purpose::kJitter, next_index) %
+                            (params.jitter_ns + 1ULL);
+              PendingPacket packet;
+              packet.sequence = sequence;
+              packet.tx_time_ns = clock.now_ns();
+              packet.due_ns = offer_slot_ns(start_ns, next_index, params.rate_pps) +
+                              params.delay_ns + jitter_offset;
+              push_survivor(packet);
+            }
+          }
+          ++next_index;
+          continue;
+        }
+      }
+
+      now = clock.now_ns();
       while (!heap.empty() && heap.top().due_ns <= now) {
         const PendingPacket pending = heap.top();
         heap.pop();
@@ -299,92 +421,24 @@ SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel
       if (runtime_error || interrupted) {
         break;
       }
-
-      const bool have_offer = finite ? (next_index < offered_count) : true;
       if (!have_offer && heap.empty()) {
         break;
       }
 
       std::uint64_t target = 0;
-      bool target_is_offer = false;
       if (have_offer) {
         const std::uint64_t slot =
             finite
                 ? start_ns +
                       plan.packets[static_cast<std::size_t>(next_index)].slot_offset_ns
                 : offer_slot_ns(start_ns, next_index, params.rate_pps);
-        if (!heap.empty() && heap.top().due_ns < slot) {
-          target = heap.top().due_ns;
-          target_is_offer = false;
-        } else {
-          target = slot;
-          target_is_offer = true;
-        }
+        target = (!heap.empty() && heap.top().due_ns < slot) ? heap.top().due_ns : slot;
       } else {
         target = heap.top().due_ns;
-        target_is_offer = false;
       }
-
-      now = clock.now_ns();
-      if (now < target) {
-        if (!wait_until_ns(clock, target, cancel)) {
-          interrupted = true;
-          break;
-        }
-        continue;
-      }
-      if (target_is_offer && have_offer) {
-        if (finite) {
-          const PlannedPacket& planned =
-              plan.packets[static_cast<std::size_t>(next_index)];
-          ++run.summary.offered;
-          if (planned.drop == DropKind::kLoss) {
-            ++run.summary.planned_loss_drops;
-          } else if (planned.drop == DropKind::kBurst) {
-            ++run.summary.planned_burst_drops;
-          } else {
-            PendingPacket packet;
-            packet.due_ns = start_ns + planned.due_offset_ns;
-            packet.sequence = planned.sequence;
-            packet.tx_time_ns = clock.now_ns();
-            heap.push(packet);
-          }
-        } else {
-          const std::uint32_t sequence =
-              static_cast<std::uint32_t>(next_index & 0xFFFFFFFFULL);
-          DropKind drop = DropKind::kNone;
-          if (burst_remaining > 0) {
-            drop = DropKind::kBurst;
-            --burst_remaining;
-          } else if (draw(params.seed, Purpose::kBurst, next_index) % 10000ULL <
-                     params.burst_loss_bp) {
-            drop = DropKind::kBurst;
-            burst_remaining = params.burst_length > 0 ? params.burst_length - 1 : 0;
-          } else if (draw(params.seed, Purpose::kLoss, next_index) % 10000ULL <
-                     params.loss_bp) {
-            drop = DropKind::kLoss;
-          }
-          ++run.summary.offered;
-          if (drop == DropKind::kLoss) {
-            ++run.summary.planned_loss_drops;
-          } else if (drop == DropKind::kBurst) {
-            ++run.summary.planned_burst_drops;
-          } else {
-            const std::uint64_t jitter_offset =
-                params.jitter_ns == 0
-                    ? 0
-                    : draw(params.seed, Purpose::kJitter, next_index) %
-                          (params.jitter_ns + 1ULL);
-            PendingPacket packet;
-            packet.sequence = sequence;
-            packet.tx_time_ns = clock.now_ns();
-            packet.due_ns = offer_slot_ns(start_ns, next_index, params.rate_pps) +
-                            params.delay_ns + jitter_offset;
-            push_survivor(packet);
-          }
-        }
-        ++next_index;
-        continue;
+      if (!wait_until_ns(clock, target, cancel)) {
+        interrupted = true;
+        break;
       }
     }
   } catch (const std::exception& exception) {
@@ -394,17 +448,18 @@ SenderRun run_sender(const SenderConfig& config, const std::atomic<bool>* cancel
     }
   }
 
+  if (!runtime_error && !interrupted && finite && clock.now_ns() > sender_deadline_ns) {
+    runtime_error = true;
+    error = "sender drain deadline exceeded";
+  }
+
   run.summary.session_id = session_id;
+  run.summary.scheduler_lateness_mean_ns =
+      lateness_mean_rational(lateness_sum, run.summary.send_attempts);
   if (run.summary.send_attempts == 0) {
-    run.summary.scheduler_lateness_mean_ns.reset();
     run.summary.scheduler_lateness_max_ns.reset();
-  } else {
-    run.summary.scheduler_lateness_mean_ns =
-        static_cast<double>(lateness_sum /
-                            static_cast<long double>(run.summary.send_attempts));
-    if (!run.summary.scheduler_lateness_max_ns.has_value()) {
-      run.summary.scheduler_lateness_max_ns = 0;
-    }
+  } else if (!run.summary.scheduler_lateness_max_ns.has_value()) {
+    run.summary.scheduler_lateness_max_ns = 0;
   }
 
   if (runtime_error) {

@@ -22,7 +22,6 @@ enum class ValidationError {
   kInvalidMagic,
   kInvalidVersion,
   kInvalidFlags,
-  kInvalidSession,
   kInvalidOversized,
   kInvalidPayloadSize,
   kForeignSession,
@@ -48,9 +47,10 @@ std::uint64_t read_u64_be(const std::uint8_t* in);
 
 std::array<std::uint8_t, kHeaderSize> encode_header(const PacketHeader& header);
 
-// Validates structural rules only (no session filter). Size checks run before field checks.
-// Precedence: short, oversized, magic, version, flags, zero session, payload size.
-// For oversized datagrams, callers must have received the true length (see PROTOCOL.md §5).
+// Validates structural rules and rejects a zero session id. Precedence, stopping at the first
+// match: short, oversized, magic, version, flags, payload size, foreign session (a zero packet
+// session is classified as foreign). For oversized datagrams, callers must have received the
+// true length (see PROTOCOL.md §5).
 ValidationError validate_packet(const std::uint8_t* data, std::size_t length,
                                 std::size_t expected_payload_size = kNoPayloadSizeCheck);
 
@@ -66,8 +66,9 @@ std::vector<std::uint8_t> encode_packet(const PacketHeader& header,
 bool decode_packet(const std::uint8_t* data, std::size_t length, PacketHeader& header,
                    std::vector<std::uint8_t>& payload, ValidationError* error = nullptr);
 
-// Zero packet session ids are always rejected. A zero accepted session means no session has
-// been latched yet, so any nonzero packet session is accepted; otherwise ids must match.
+// A zero packet session id is always foreign_session and is never latched. A zero accepted
+// session id means no session has been latched yet, so any nonzero packet session is accepted;
+// otherwise ids must match.
 ValidationError validate_session(std::uint64_t packet_session_id,
                                  std::uint64_t accepted_session_id);
 
@@ -83,13 +84,15 @@ enum class ArrivalKind {
   kStaleOutsideWindow,
 };
 
-// Bounded active-window duplicate/reorder tracker. Default window is 2^20 sequences;
-// any window size in [1, 2^24] is accepted.
+// Bounded active-window duplicate/reorder tracker. The default and maximum window is 2^24
+// sequences. An optional expected_count restricts valid sequences to [0, expected_count);
+// sequences outside that range are stale and never mutate the window.
 class SequenceTracker {
  public:
-  static constexpr std::uint32_t kDefaultWindowSize = 1u << 20;
+  static constexpr std::uint32_t kDefaultWindowSize = 1u << 24;
 
-  explicit SequenceTracker(std::uint32_t window_size = kDefaultWindowSize);
+  explicit SequenceTracker(std::uint32_t window_size = kDefaultWindowSize,
+                           std::uint32_t expected_count = 0);
   ~SequenceTracker();
   SequenceTracker(SequenceTracker&&) noexcept;
   SequenceTracker& operator=(SequenceTracker&&) noexcept;

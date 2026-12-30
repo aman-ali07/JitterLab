@@ -78,7 +78,8 @@ TEST(Protocol, RoundTripHeaderFields) {
       PacketHeader rejected;
       ValidationError error = ValidationError::kNone;
       EXPECT_FALSE(jitterlab::decode_header(wire.data(), wire.size(), rejected, &error));
-      EXPECT_EQ(error, ValidationError::kInvalidSession);
+      // never-seen-red: zero session is classified as foreign, not a structural invalid.
+      EXPECT_EQ(error, ValidationError::kForeignSession);
       EXPECT_THROW(jitterlab::encode_packet(header, nullptr, 0), std::invalid_argument);
       continue;
     }
@@ -276,22 +277,23 @@ TEST(Protocol, ZeroSessionRejected) {
   std::vector<std::uint8_t> zero_session = base;
   jitterlab::write_u64_be(zero_session.data() + 4, 0);
 
+  // never-seen-red: zero session is foreign (valid structure), never invalid_session.
   EXPECT_EQ(jitterlab::validate_packet(zero_session.data(), zero_session.size()),
-            ValidationError::kInvalidSession);
+            ValidationError::kForeignSession);
   EXPECT_EQ(jitterlab::validate_packet(zero_session.data(), zero_session.size(), 2),
-            ValidationError::kInvalidSession);
+            ValidationError::kForeignSession);
 
   PacketHeader decoded;
   ValidationError error = ValidationError::kNone;
   EXPECT_FALSE(jitterlab::decode_header(zero_session.data(), zero_session.size(), decoded,
                                         &error));
-  EXPECT_EQ(error, ValidationError::kInvalidSession);
+  EXPECT_EQ(error, ValidationError::kForeignSession);
 
   std::vector<std::uint8_t> decoded_payload;
   error = ValidationError::kNone;
   EXPECT_FALSE(jitterlab::decode_packet(zero_session.data(), zero_session.size(), decoded,
                                         decoded_payload, &error));
-  EXPECT_EQ(error, ValidationError::kInvalidSession);
+  EXPECT_EQ(error, ValidationError::kForeignSession);
   EXPECT_TRUE(decoded_payload.empty());
 
   // A zero session alone is the difference between a valid packet and a rejected one.
@@ -322,7 +324,7 @@ TEST(Protocol, ZeroSessionPrecedence) {
   EXPECT_EQ(jitterlab::validate_packet(oversized.data(), oversized.size()),
             ValidationError::kInvalidOversized);
 
-  // Header fields follow wire order: magic, version, flags, then session.
+  // Header fields follow wire order: magic, version, flags.
   EXPECT_EQ(jitterlab::validate_packet(mutated(0, 0x00).data(), zero_session.size()),
             ValidationError::kInvalidMagic);
   const std::vector<std::uint8_t> bad_version = mutated(2, 0x02);
@@ -332,11 +334,13 @@ TEST(Protocol, ZeroSessionPrecedence) {
   EXPECT_EQ(jitterlab::validate_packet(bad_flags.data(), bad_flags.size()),
             ValidationError::kInvalidFlags);
 
-  // Zero session is checked before the expected payload size.
+  // never-seen-red: payload-size mismatch precedes the zero-session foreign check.
   EXPECT_EQ(jitterlab::validate_packet(zero_session.data(), zero_session.size(), 1),
-            ValidationError::kInvalidSession);
+            ValidationError::kInvalidPayloadSize);
   EXPECT_EQ(jitterlab::validate_packet(zero_session.data(), zero_session.size(), 3),
-            ValidationError::kInvalidSession);
+            ValidationError::kInvalidPayloadSize);
+  EXPECT_EQ(jitterlab::validate_packet(zero_session.data(), zero_session.size(), 2),
+            ValidationError::kForeignSession);
 }
 
 TEST(Protocol, ReceiveBufferNoTruncation) {
@@ -416,8 +420,6 @@ TEST(Protocol, ValidationErrorNames) {
                "invalid_version");
   EXPECT_STREQ(jitterlab::validation_error_name(ValidationError::kInvalidFlags),
                "invalid_flags");
-  EXPECT_STREQ(jitterlab::validation_error_name(ValidationError::kInvalidSession),
-               "invalid_session");
   EXPECT_STREQ(jitterlab::validation_error_name(ValidationError::kInvalidOversized),
                "invalid_oversized");
   EXPECT_STREQ(jitterlab::validation_error_name(ValidationError::kInvalidPayloadSize),
@@ -425,9 +427,10 @@ TEST(Protocol, ValidationErrorNames) {
   EXPECT_STREQ(jitterlab::validation_error_name(ValidationError::kForeignSession),
                "foreign_session");
 
-  // Zero packet sessions are always invalid; a zero accepted session means "none latched".
-  EXPECT_EQ(jitterlab::validate_session(0, 0), ValidationError::kInvalidSession);
-  EXPECT_EQ(jitterlab::validate_session(0, 7), ValidationError::kInvalidSession);
+  // never-seen-red: zero packet sessions are always foreign, never latched;
+  // a zero accepted session means "none latched".
+  EXPECT_EQ(jitterlab::validate_session(0, 0), ValidationError::kForeignSession);
+  EXPECT_EQ(jitterlab::validate_session(0, 7), ValidationError::kForeignSession);
   EXPECT_EQ(jitterlab::validate_session(7, 0), ValidationError::kNone);
   EXPECT_EQ(jitterlab::validate_session(7, 7), ValidationError::kNone);
   EXPECT_EQ(jitterlab::validate_session(7, 8), ValidationError::kForeignSession);
@@ -628,12 +631,13 @@ TEST(Sequence, BenchmarkWindowSizesAllowed) {
 }
 
 TEST(Sequence, DefaultWindowIsBounded) {
+  // never-seen-red: default window is 2^24.
   SequenceTracker tracker;
   EXPECT_EQ(tracker.window_size(), SequenceTracker::kDefaultWindowSize);
-  EXPECT_EQ(tracker.window_size(), 1u << 20);
+  EXPECT_EQ(tracker.window_size(), 1u << 24);
   EXPECT_EQ(tracker.observe(0), ArrivalKind::kInOrderUnique);
   // Jump past the whole default window: old entry is dropped, state stays bounded.
-  const std::uint32_t far = 3u * (1u << 20);
+  const std::uint32_t far = 3u * (1u << 24);
   EXPECT_EQ(tracker.observe(far), ArrivalKind::kInOrderUnique);
   EXPECT_EQ(tracker.tracked_count(), 1u);
   EXPECT_FALSE(tracker.contains(0));
@@ -650,4 +654,58 @@ TEST(Sequence, DefaultWindowIsBounded) {
   EXPECT_EQ(small.highest(), 99u);
   EXPECT_TRUE(small.contains(96));
   EXPECT_FALSE(small.contains(95));
+}
+
+TEST(Sequence, ExpectedCountBoundsRange) {
+  // never-seen-red: expected_count restricts valid sequences to [0, expected_count);
+  // out-of-range arrivals are stale and never mutate the tracker.
+  SequenceTracker tracker(8, 10);
+  EXPECT_TRUE(tracker.empty());
+  EXPECT_EQ(tracker.observe(10), ArrivalKind::kStaleOutsideWindow);
+  EXPECT_TRUE(tracker.empty());
+  EXPECT_EQ(tracker.highest(), 0u);
+  EXPECT_EQ(tracker.tracked_count(), 0u);
+  EXPECT_FALSE(tracker.contains(10));
+
+  EXPECT_EQ(tracker.observe(0), ArrivalKind::kInOrderUnique);
+  EXPECT_EQ(tracker.observe(12), ArrivalKind::kStaleOutsideWindow);
+  EXPECT_EQ(tracker.highest(), 0u);
+  EXPECT_EQ(tracker.tracked_count(), 1u);
+  EXPECT_FALSE(tracker.contains(12));
+
+  // Gap-filling arrival behind highest but inside window and range is out-of-order unique.
+  EXPECT_EQ(tracker.observe(5), ArrivalKind::kInOrderUnique);
+  EXPECT_EQ(tracker.observe(3), ArrivalKind::kOutOfOrderUnique);
+  EXPECT_TRUE(tracker.contains(3));
+  EXPECT_EQ(tracker.observe(3), ArrivalKind::kDuplicate);
+  EXPECT_EQ(tracker.highest(), 5u);
+  EXPECT_EQ(tracker.tracked_count(), 3u);
+
+  // The largest valid sequence is accepted; seq 0 leaves the 8-wide window and the
+  // first out-of-range sequence (10) is stale without mutating the tracker.
+  EXPECT_EQ(tracker.observe(9), ArrivalKind::kInOrderUnique);
+  EXPECT_EQ(tracker.highest(), 9u);
+  EXPECT_EQ(tracker.tracked_count(), 3u);
+  EXPECT_FALSE(tracker.contains(0));
+  EXPECT_EQ(tracker.observe(10), ArrivalKind::kStaleOutsideWindow);
+  EXPECT_EQ(tracker.highest(), 9u);
+  EXPECT_EQ(tracker.tracked_count(), 3u);
+  EXPECT_FALSE(tracker.contains(10));
+  EXPECT_TRUE(tracker.contains(9));
+}
+
+TEST(Sequence, StaleTakesPrecedenceOverDuplicateBit) {
+  // never-seen-red: once a recorded sequence leaves the active window, observing it again
+  // is stale rather than duplicate even though its old bit may still be set in the ring.
+  SequenceTracker tracker(4);
+  EXPECT_EQ(tracker.observe(3), ArrivalKind::kInOrderUnique);
+  EXPECT_EQ(tracker.observe(3), ArrivalKind::kDuplicate);
+  // Advance by exactly the window size: seq 3 is now at distance 4 (outside window).
+  EXPECT_EQ(tracker.observe(7), ArrivalKind::kInOrderUnique);
+  EXPECT_FALSE(tracker.contains(3));
+  EXPECT_EQ(tracker.observe(3), ArrivalKind::kStaleOutsideWindow);
+  EXPECT_EQ(tracker.observe(3), ArrivalKind::kStaleOutsideWindow);
+  EXPECT_FALSE(tracker.contains(3));
+  EXPECT_EQ(tracker.highest(), 7u);
+  EXPECT_EQ(tracker.tracked_count(), 1u);
 }

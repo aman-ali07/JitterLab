@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -20,59 +21,107 @@ bool sum_equals(std::uint64_t lhs, std::initializer_list<std::uint64_t> terms) {
   return static_cast<u128>(lhs) == sum;
 }
 
-struct RoundedDecimal6 {
-  long double integer_part = 0.0L;
-  std::uint32_t fraction = 0;  // 0..999999
+constexpr std::uint64_t kScale6 = 1'000'000;
+
+std::string u128_to_decimal(u128 value) {
+  if (value == 0) {
+    return "0";
+  }
+  std::string digits;
+  while (value != 0) {
+    digits.push_back(static_cast<char>('0' + static_cast<unsigned>(value % 10)));
+    value /= 10;
+  }
+  std::reverse(digits.begin(), digits.end());
+  return digits;
+}
+
+// Rounds num/den to an integer count of 1e-6 units, half away from zero.
+u128 round_scaled_6(u128 num, u128 den) {
+  const u128 scaled = num * kScale6;
+  u128 quotient = scaled / den;
+  const u128 remainder = scaled % den;
+  // r >= den - r is equivalent to 2*r >= den without overflowing u128.
+  if (remainder >= den - remainder) {
+    ++quotient;
+  }
+  return quotient;
+}
+
+// Nearest double to the exact 6-decimal value q / 1e6.
+double scaled_6_to_double(u128 q) {
+  return static_cast<double>(static_cast<long double>(q) / 1.0e6L);
+}
+
+double round_ratio_u128(u128 num, u128 den) {
+  return scaled_6_to_double(round_scaled_6(num, den));
+}
+
+std::string format_scaled_6(u128 q) {
+  const u128 whole = q / kScale6;
+  const unsigned fraction = static_cast<unsigned>(q % kScale6);
+  char digits[7];
+  std::snprintf(digits, sizeof(digits), "%06u", fraction);
+  return u128_to_decimal(whole) + "." + digits;
+}
+
+struct BinaryDecomposition {
+  bool negative = false;
+  bool zero = false;
+  std::uint64_t mantissa = 0;  // abs(value) == mantissa * 2^exponent
+  int exponent = 0;
 };
 
-// Rounds a finite, non-negative double magnitude to the 6th decimal, half away
-// from zero. A decimal tie such as 5e-7 can map to a double slightly below the
-// half boundary; snap values within the input double's rounding error of a half
-// boundary so those decimal literals still round up.
-RoundedDecimal6 round_magnitude_to_6(double magnitude_value) {
-  RoundedDecimal6 result;
-  if (magnitude_value == 0.0) {
-    return result;
-  }
-  const long double magnitude = static_cast<long double>(magnitude_value);
-  const long double integer_floor = std::floor(magnitude);
-  const long double remainder = magnitude - integer_floor;
-  const long double scaled_fraction = remainder * 1'000'000.0L;
-  const long double scaled_floor = std::floor(scaled_fraction);
-  const long double fraction = scaled_fraction - scaled_floor;
-
-  bool round_up = false;
-  if (fraction > 0.5L) {
-    round_up = true;
-  } else if (fraction < 0.5L) {
-    // One ulp of the input double, expressed in units of 1e-6.
-    const double next = std::nextafter(
-        magnitude_value, std::numeric_limits<double>::infinity());
-    const long double ulp_scaled =
-        static_cast<long double>(next - magnitude_value) * 1'000'000.0L;
-    // When a double cannot resolve the 6th decimal (ulp >= 1 unit), snapping
-    // would be ambiguous; fall back to exact binary rounding.
-    if (std::isfinite(ulp_scaled) && ulp_scaled < 1.0L) {
-      const long double tolerance =
-          0.5L * ulp_scaled +
-          8.0L * std::numeric_limits<long double>::epsilon() * scaled_fraction;
-      if (0.5L - fraction <= tolerance) {
-        round_up = true;
-      }
+BinaryDecomposition decompose_double(double value) {
+  std::uint64_t bits = 0;
+  std::memcpy(&bits, &value, sizeof(bits));
+  BinaryDecomposition out;
+  out.negative = (bits >> 63) != 0;
+  const std::uint64_t exponent_field = (bits >> 52) & 0x7FFu;
+  const std::uint64_t fraction = bits & 0x000FFFFFFFFFFFFFULL;
+  if (exponent_field == 0) {
+    if (fraction == 0) {
+      out.zero = true;
+      return out;
     }
+    out.mantissa = fraction;
+    out.exponent = -1074;
   } else {
-    round_up = true;  // Exact half rounds away from zero.
+    out.mantissa = fraction | 0x0010000000000000ULL;
+    out.exponent = static_cast<int>(exponent_field) - 1023 - 52;
   }
+  return out;
+}
 
-  long double rounded_fraction = scaled_floor + (round_up ? 1.0L : 0.0L);
-  long double integer_part = integer_floor;
-  if (rounded_fraction >= 1'000'000.0L) {
-    rounded_fraction -= 1'000'000.0L;
-    integer_part += 1.0L;
+// Computes the exact round-half-away-from-zero count of 1e-6 units for the
+// decomposed magnitude. Returns false when the value is a large integer whose
+// scaled representation exceeds u128; such doubles have no fractional part.
+bool scaled_6_of_decomposed(const BinaryDecomposition& decomposition, u128& q) {
+  if (decomposition.exponent >= 0) {
+    // mantissa has at most 53 bits; 53 + exponent + 20 must stay within 128.
+    if (decomposition.exponent > 54) {
+      return false;
+    }
+    q = (static_cast<u128>(decomposition.mantissa) << decomposition.exponent) *
+        kScale6;
+    return true;
   }
-  result.integer_part = integer_part;
-  result.fraction = static_cast<std::uint32_t>(rounded_fraction);
-  return result;
+  const int shift = -decomposition.exponent;
+  const u128 scaled_mantissa =
+      static_cast<u128>(decomposition.mantissa) * kScale6;
+  if (shift >= 128) {
+    // scaled_mantissa is below 2^73, far below half of 2^shift.
+    q = 0;
+    return true;
+  }
+  q = scaled_mantissa >> shift;
+  const u128 remainder =
+      scaled_mantissa & ((static_cast<u128>(1) << shift) - 1);
+  const u128 half = static_cast<u128>(1) << (shift - 1);
+  if (remainder >= half) {
+    ++q;
+  }
+  return true;
 }
 
 }  // namespace
@@ -100,12 +149,12 @@ LatencySummary summarize_latency(std::vector<std::uint64_t> samples) {
   if (samples.empty()) {
     return summary;
   }
-  long double sum = 0.0L;
+  u128 sum = 0;
   for (const std::uint64_t sample : samples) {
-    sum += static_cast<long double>(sample);
+    sum += static_cast<u128>(sample);
   }
   summary.mean_ns =
-      static_cast<double>(sum / static_cast<long double>(samples.size()));
+      scaled_6_to_double(round_scaled_6(sum, static_cast<u128>(samples.size())));
   summary.p50_ns = nearest_rank_percentile(samples, 50);
   summary.p95_ns = nearest_rank_percentile(samples, 95);
   summary.p99_ns = nearest_rank_percentile(samples, 99);
@@ -156,7 +205,7 @@ std::optional<double> safe_ratio(std::uint64_t numerator,
   if (denominator == 0) {
     return std::nullopt;
   }
-  return static_cast<double>(numerator) / static_cast<double>(denominator);
+  return round_ratio_u128(numerator, denominator);
 }
 
 // window_s is validated at config time to be >= 1; a zero window is a caller
@@ -168,16 +217,18 @@ ThroughputSummary compute_throughput(std::uint64_t sent_ok,
   if (window_s == 0) {
     throw std::invalid_argument("compute_throughput: window_s must be > 0");
   }
-  const double window = static_cast<double>(window_s);
-  const double payload = static_cast<double>(payload_bytes);
+  const u128 window = static_cast<u128>(window_s);
+  const u128 payload = static_cast<u128>(payload_bytes);
   ThroughputSummary summary;
   summary.window_s = window_s;
   summary.sent_payload_bytes_per_s =
-      static_cast<double>(sent_ok) * payload / window;
+      round_ratio_u128(static_cast<u128>(sent_ok) * payload, window);
   summary.delivered_payload_bytes_per_s =
-      static_cast<double>(delivered) * payload / window;
-  summary.sent_packets_per_s = static_cast<double>(sent_ok) / window;
-  summary.delivered_packets_per_s = static_cast<double>(delivered) / window;
+      round_ratio_u128(static_cast<u128>(delivered) * payload, window);
+  summary.sent_packets_per_s =
+      round_ratio_u128(static_cast<u128>(sent_ok), window);
+  summary.delivered_packets_per_s =
+      round_ratio_u128(static_cast<u128>(delivered), window);
   return summary;
 }
 
@@ -186,70 +237,78 @@ std::optional<double> mean_occupancy(std::uint64_t occupancy_integral_packet_ns,
   if (active_duration_ns == 0) {
     return std::nullopt;
   }
-  return static_cast<double>(occupancy_integral_packet_ns) /
-         static_cast<double>(active_duration_ns);
+  return round_ratio_u128(occupancy_integral_packet_ns, active_duration_ns);
+}
+
+std::string format_rational_fixed_6(std::uint64_t numerator,
+                                    std::uint64_t denominator) {
+  if (denominator == 0) {
+    throw std::invalid_argument("format_rational_fixed_6: denominator must be > 0");
+  }
+  return format_scaled_6(round_scaled_6(numerator, denominator));
+}
+
+double round_rational_to_6_decimals(std::uint64_t numerator,
+                                    std::uint64_t denominator) {
+  if (denominator == 0) {
+    throw std::invalid_argument(
+        "round_rational_to_6_decimals: denominator must be > 0");
+  }
+  return round_ratio_u128(numerator, denominator);
 }
 
 double round_to_6_decimals(double value) {
-  if (!std::isfinite(value) || value == 0.0) {
-    return value == 0.0 ? 0.0 : value;  // Normalize -0.0; keep NaN/inf.
+  if (!std::isfinite(value)) {
+    return value;
   }
-  const bool negative = value < 0.0;
-  const RoundedDecimal6 rounded =
-      round_magnitude_to_6(std::fabs(value));
-  if (rounded.integer_part == 0.0L && rounded.fraction == 0) {
+  const BinaryDecomposition decomposition = decompose_double(value);
+  if (decomposition.zero) {
     return 0.0;
   }
-  const long double magnitude =
-      rounded.integer_part +
-      static_cast<long double>(rounded.fraction) / 1'000'000.0L;
-  const double result =
-      static_cast<double>(negative ? -magnitude : magnitude);
-  return result == 0.0 ? 0.0 : result;
+  u128 q = 0;
+  if (!scaled_6_of_decomposed(decomposition, q)) {
+    return value;
+  }
+  if (q == 0) {
+    return 0.0;
+  }
+  const double magnitude = scaled_6_to_double(q);
+  return decomposition.negative ? -magnitude : magnitude;
 }
 
 std::string format_fixed_6(double value) {
   if (!std::isfinite(value)) {
     return "0.000000";
   }
-  if (value == 0.0) {
+  const BinaryDecomposition decomposition = decompose_double(value);
+  if (decomposition.zero) {
     return "0.000000";
   }
-  const bool negative = value < 0.0;
-  const RoundedDecimal6 rounded =
-      round_magnitude_to_6(std::fabs(value));
-  const bool nonzero =
-      rounded.integer_part != 0.0L || rounded.fraction != 0;
-
-  std::string out;
-  if (negative && nonzero) {
-    out.push_back('-');
-  }
-
-  // 2^64: largest exclusive bound representable exactly for uint64 formatting.
-  const long double uint64_limit = 18446744073709551616.0L;
-  if (rounded.integer_part < uint64_limit) {
-    const std::uint64_t whole =
-        static_cast<std::uint64_t>(rounded.integer_part);
-    out += std::to_string(whole);
-  } else {
-    char integer_buffer[400];
-    const int integer_written = std::snprintf(
-        integer_buffer, sizeof(integer_buffer), "%.0Lf",
-        rounded.integer_part);
-    if (integer_written < 0 ||
-        static_cast<std::size_t>(integer_written) >=
-            sizeof(integer_buffer)) {
+  u128 q = 0;
+  if (scaled_6_of_decomposed(decomposition, q)) {
+    if (q == 0) {
       return "0.000000";
     }
-    out.append(integer_buffer, static_cast<std::size_t>(integer_written));
+    std::string out;
+    if (decomposition.negative) {
+      out.push_back('-');
+    }
+    out += format_scaled_6(q);
+    return out;
   }
-
-  out.push_back('.');
-  char digits[7];
-  std::snprintf(digits, sizeof(digits), "%06u",
-                static_cast<unsigned int>(rounded.fraction));
-  out += digits;
+  // Large finite doubles are integers; print their exact integer value.
+  char integer_buffer[400];
+  const int written =
+      std::snprintf(integer_buffer, sizeof(integer_buffer), "%.0f", std::fabs(value));
+  if (written < 0 || static_cast<std::size_t>(written) >= sizeof(integer_buffer)) {
+    return "0.000000";
+  }
+  std::string out;
+  if (decomposition.negative) {
+    out.push_back('-');
+  }
+  out.append(integer_buffer, static_cast<std::size_t>(written));
+  out += ".000000";
   return out;
 }
 
@@ -270,8 +329,7 @@ std::vector<std::string> check_accounting(const AccountingInputs& inputs) {
                   {inputs.invalid_short, inputs.invalid_magic,
                    inputs.invalid_version, inputs.invalid_flags,
                    inputs.invalid_oversized, inputs.invalid_payload_size,
-                   inputs.invalid_session, inputs.foreign_session,
-                   inputs.valid_datagrams})) {
+                   inputs.foreign_session, inputs.valid_datagrams})) {
     failures.push_back(
         "datagrams_total != sum(invalid_*) + foreign_session + valid_datagrams");
   }

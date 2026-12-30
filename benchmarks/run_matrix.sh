@@ -7,7 +7,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=benchmarks/common.sh
 source "$SCRIPT_DIR/common.sh"
 
-OUT="${JITTERLAB_RESULTS_DIR:-/tmp/opencode/jitterlab-results}"
+OUT="${JITTERLAB_RESULTS_DIR:-$JITTERLAB_STAGE_ROOT_DEFAULT}"
 DURATION="${JITTERLAB_MATRIX_DURATION:-5}"
 SEED="${JITTERLAB_MATRIX_SEED:-20261229}"
 
@@ -49,25 +49,76 @@ run_case() {
   echo "ok  $name"
 }
 
-{
-  echo "generated_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  echo "hostname=$(hostname)"
-  echo "uname=$(uname -srmo)"
-  echo "cpu_count=$(nproc)"
-  echo "cpu_model=$(lscpu | awk -F: '/Model name/ {sub(/^ +/, "", $2); print $2; exit}')"
-  echo "cxx=${CXX:-c++}"
-  echo "compiler=$(${CXX:-c++} --version | head -1)"
-  echo "cmake=$(cmake --version | head -1)"
-  echo "ninja=$(ninja --version)"
-  echo "cmake_build_type=Release"
-  echo "sanitize=${JITTERLAB_SANITIZE:-none}"
-  echo "binary=$BIN"
-  echo "binary_sha256=$(sha256sum "$BIN" | awk '{print $1}')"
-  echo "git_commit=$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)"
-  echo "git_dirty=$(git -C "$ROOT" status --porcelain 2>/dev/null | wc -l)"
-  echo "matrix_duration_s=$DURATION"
-  echo "matrix_seed=$SEED"
-} > "$OUT/environment.txt"
+python="$(jitterlab_python)"
+CPU_MODEL="$(lscpu | awk -F: '/Model name/ {sub(/^ +/, "", $2); print $2; exit}' 2>/dev/null || true)"
+if [[ -z "$CPU_MODEL" ]]; then
+  CPU_MODEL="unknown"
+fi
+"$python" - "$OUT/environment.json" \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  "$(hostname)" \
+  "$(uname -srmo)" \
+  "$(nproc)" \
+  "$CPU_MODEL" \
+  "${CXX:-c++}" \
+  "$(${CXX:-c++} --version | head -1)" \
+  "$(cmake --version | head -1)" \
+  "$(ninja --version)" \
+  "Release" \
+  "${JITTERLAB_SANITIZE:-none}" \
+  "$BIN" \
+  "$(sha256sum "$BIN" | awk '{print $1}')" \
+  "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || echo unknown)" \
+  "$(git -C "$ROOT" status --porcelain 2>/dev/null | wc -l)" \
+  "$DURATION" \
+  "$SEED" <<'PY'
+import json
+import sys
+
+(
+    out_path,
+    generated_utc,
+    hostname,
+    uname_text,
+    cpu_count,
+    cpu_model,
+    cxx,
+    compiler,
+    cmake_version,
+    ninja_version,
+    cmake_build_type,
+    sanitize,
+    binary,
+    binary_sha256,
+    git_commit,
+    git_dirty,
+    matrix_duration_s,
+    matrix_seed,
+) = sys.argv[1:]
+
+document = {
+    "generated_utc": generated_utc,
+    "hostname": hostname,
+    "uname": uname_text,
+    "cpu_count": int(cpu_count),
+    "cpu_model": cpu_model,
+    "cxx": cxx,
+    "compiler": compiler,
+    "cmake": cmake_version,
+    "ninja": ninja_version,
+    "cmake_build_type": cmake_build_type,
+    "sanitize": sanitize,
+    "binary": binary,
+    "binary_sha256": binary_sha256,
+    "git_commit": git_commit,
+    "git_dirty": int(git_dirty),
+    "matrix_duration_s": int(matrix_duration_s),
+    "matrix_seed": int(matrix_seed),
+}
+with open(out_path, "w", encoding="utf-8") as handle:
+    json.dump(document, handle, indent=2, sort_keys=True)
+    handle.write("\n")
+PY
 
 echo "running matrix: duration=${DURATION}s seed=${SEED} -> ${OUT}"
 

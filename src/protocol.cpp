@@ -53,8 +53,6 @@ const char* validation_error_name(ValidationError error) {
       return "invalid_version";
     case ValidationError::kInvalidFlags:
       return "invalid_flags";
-    case ValidationError::kInvalidSession:
-      return "invalid_session";
     case ValidationError::kInvalidOversized:
       return "invalid_oversized";
     case ValidationError::kInvalidPayloadSize:
@@ -116,7 +114,9 @@ std::array<std::uint8_t, kHeaderSize> encode_header(const PacketHeader& header) 
 
 // Precedence: length checks first (short, then oversized) so an oversized datagram with a
 // corrupted header is still counted as oversized, then structural header fields in wire
-// order (magic, version, flags, session), then the optional payload-size constraint.
+// order (magic, version, flags), then the optional payload-size constraint, and finally
+// the zero session classification (a structurally valid packet with a zero session is
+// foreign, never a structural invalid).
 ValidationError validate_packet(const std::uint8_t* data, std::size_t length,
                                 std::size_t expected_payload_size) {
   if (data == nullptr || length < kHeaderSize) {
@@ -134,12 +134,12 @@ ValidationError validate_packet(const std::uint8_t* data, std::size_t length,
   if (data[kFlagsOffset] != 0) {
     return ValidationError::kInvalidFlags;
   }
-  if (read_u64_be(data + kSessionOffset) == 0) {
-    return ValidationError::kInvalidSession;
-  }
   if (expected_payload_size != kNoPayloadSizeCheck &&
       length - kHeaderSize != expected_payload_size) {
     return ValidationError::kInvalidPayloadSize;
+  }
+  if (read_u64_be(data + kSessionOffset) == 0) {
+    return ValidationError::kForeignSession;
   }
   return ValidationError::kNone;
 }
@@ -201,7 +201,7 @@ bool decode_packet(const std::uint8_t* data, std::size_t length, PacketHeader& h
 ValidationError validate_session(std::uint64_t packet_session_id,
                                  std::uint64_t accepted_session_id) {
   if (packet_session_id == 0) {
-    return ValidationError::kInvalidSession;
+    return ValidationError::kForeignSession;
   }
   if (accepted_session_id == 0 || packet_session_id == accepted_session_id) {
     return ValidationError::kNone;
@@ -210,13 +210,17 @@ ValidationError validate_session(std::uint64_t packet_session_id,
 }
 
 std::int32_t seq_diff(std::uint32_t a, std::uint32_t b) {
-  const std::uint32_t delta = a - b;
-  if (delta <= 0x7FFFFFFFu) {
-    return static_cast<std::int32_t>(delta);
+  constexpr std::int64_t kTwoPow32 = 0x100000000LL;
+  constexpr std::int64_t kHalfRange = 0x80000000LL;
+  // Exact signed algebra keeps the result in [-2^31, 2^31 - 1] before a plain in-range
+  // narrowing, with no implementation-defined conversions.
+  std::int64_t delta = static_cast<std::int64_t>(a) - static_cast<std::int64_t>(b);
+  if (delta >= kHalfRange) {
+    delta -= kTwoPow32;
+  } else if (delta < -kHalfRange) {
+    delta += kTwoPow32;
   }
-  // Map the upper half of the modular range into [-2^31, -1] without relying on an
-  // implementation-defined unsigned-to-signed narrowing.
-  return static_cast<std::int32_t>(static_cast<std::int64_t>(delta) - 0x100000000LL);
+  return static_cast<std::int32_t>(delta);
 }
 
 bool seq_before(std::uint32_t a, std::uint32_t b) {
@@ -228,9 +232,14 @@ bool seq_after(std::uint32_t a, std::uint32_t b) {
 }
 
 struct SequenceTracker::Impl {
-  explicit Impl(std::uint32_t size)
+  Impl(std::uint32_t size, std::uint32_t expected)
       : window_size(size),
+        expected_count(expected),
         bits((static_cast<std::size_t>(size) + 63u) / 64u, 0) {}
+
+  bool in_expected_range(std::uint32_t sequence) const {
+    return expected_count == 0 || sequence < expected_count;
+  }
 
   bool slot_is_set(std::size_t slot) const {
     return ((bits[slot >> 6] >> (slot & 63u)) & 1ULL) != 0;
@@ -274,6 +283,7 @@ struct SequenceTracker::Impl {
   }
 
   std::uint32_t window_size;
+  std::uint32_t expected_count;
   bool empty = true;
   std::uint32_t highest = 0;
   std::size_t count = 0;
@@ -284,17 +294,23 @@ SequenceTracker::~SequenceTracker() = default;
 SequenceTracker::SequenceTracker(SequenceTracker&&) noexcept = default;
 SequenceTracker& SequenceTracker::operator=(SequenceTracker&&) noexcept = default;
 
-SequenceTracker::SequenceTracker(std::uint32_t window_size) {
+SequenceTracker::SequenceTracker(std::uint32_t window_size,
+                                 std::uint32_t expected_count) {
   if (window_size == 0) {
     throw std::invalid_argument("window_size must be nonzero");
   }
-  if (window_size > (1u << 24)) {
+  if (window_size > kDefaultWindowSize) {
     throw std::invalid_argument("window_size must not exceed 2^24");
   }
-  impl_ = std::make_unique<Impl>(window_size);
+  impl_ = std::make_unique<Impl>(window_size, expected_count);
 }
 
 ArrivalKind SequenceTracker::observe(std::uint32_t sequence) {
+  // Out-of-range and window-staleness checks take precedence over duplicate bits and must
+  // never mutate state.
+  if (!impl_->in_expected_range(sequence)) {
+    return ArrivalKind::kStaleOutsideWindow;
+  }
   if (impl_->empty) {
     impl_->empty = false;
     impl_->highest = sequence;
@@ -332,7 +348,7 @@ bool SequenceTracker::empty() const {
 }
 
 bool SequenceTracker::contains(std::uint32_t sequence) const {
-  if (impl_->empty) {
+  if (!impl_->in_expected_range(sequence) || impl_->empty) {
     return false;
   }
   const std::int32_t behind = seq_diff(impl_->highest, sequence);

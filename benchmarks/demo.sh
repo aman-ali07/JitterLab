@@ -8,7 +8,7 @@ ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=benchmarks/common.sh
 source "$SCRIPT_DIR/common.sh"
 
-OUT="${JITTERLAB_DEMO_OUT:-/tmp/opencode/jitterlab-demo}"
+OUT="${JITTERLAB_DEMO_OUT:-$JITTERLAB_STAGE_ROOT_DEFAULT/demo}"
 DURATION="${JITTERLAB_DEMO_DURATION:-15}"
 SEED="${JITTERLAB_DEMO_SEED:-20261229}"
 RATE=1000

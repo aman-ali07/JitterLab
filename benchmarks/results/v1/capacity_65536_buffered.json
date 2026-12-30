@@ -14,7 +14,7 @@
     "jitter_ns": 20000000,
     "reorder_bp": 1000,
     "playout_delay_ns": 40000000,
-    "buffer_capacity_packets": 4096
+    "buffer_capacity_packets": 65536
   },
   "method": {
     "network_path": "ipv4_loopback",
@@ -25,15 +25,6 @@
     "protocol_version": 1,
     "model_version": 1
   },
-  "environment": {
-    "os": "Linux",
-    "kernel": "6.8.0-163-generic",
-    "arch": "x86_64",
-    "logical_cpus": 4,
-    "compiler": "13.3.0",
-    "build_type": "Release",
-    "sanitizers": "none"
-  },
   "threading": {
     "topology": "buffered",
     "thread_count": 4
@@ -42,13 +33,14 @@
     "offered": 5000,
     "planned_loss_drops": 256,
     "planned_burst_drops": 0,
+    "planned_reorder_eligible_pairs": 2372,
     "planned_reorder_pairs": 224,
     "send_attempts": 4744,
     "sent_ok": 4744,
     "send_errors": 0,
     "scheduler_late_sends": 4744,
-    "scheduler_lateness_mean_ns": 86108.976813,
-    "scheduler_lateness_max_ns": 2939994
+    "scheduler_lateness_mean_ns": 168302.486088,
+    "scheduler_lateness_max_ns": 6312960
   },
   "receiver": {
     "datagrams_total": 4744,
@@ -56,7 +48,6 @@
     "invalid_magic": 0,
     "invalid_version": 0,
     "invalid_flags": 0,
-    "invalid_session": 0,
     "invalid_oversized": 0,
     "invalid_payload_size": 0,
     "foreign_session": 0,
@@ -75,6 +66,8 @@
     "late_dropped": 0,
     "buffer_overflow_dropped": 0,
     "admission_drops": 0,
+    "delivered_out_of_order": 0,
+    "ordered_delivery_ratio": 1.000000,
     "wire_loss_ratio": 0.000000,
     "wire_delivery_ratio": 1.000000,
     "offered_loss_ratio": 0.051200,
@@ -84,22 +77,22 @@
     "unit": "ns",
     "percentiles_valid": true,
     "wire_samples": 4744,
-    "wire_mean": 10105710.661046,
-    "wire_p50": 10129853,
-    "wire_p95": 19023368,
-    "wire_p99": 19927620,
-    "wire_max": 21237792,
+    "wire_mean": 10232153.204469,
+    "wire_p50": 10244493,
+    "wire_p95": 19116939,
+    "wire_p99": 20052177,
+    "wire_max": 24723648,
     "delivery_samples": 4744,
-    "delivery_mean": 44023019.595911,
-    "delivery_p50": 44040005,
-    "delivery_p95": 44074690,
-    "delivery_p99": 44118275,
-    "delivery_max": 44132279
+    "delivery_mean": 43935583.636594,
+    "delivery_p50": 44020746,
+    "delivery_p95": 44061285,
+    "delivery_p99": 44089853,
+    "delivery_max": 44096994
   },
   "jitter": {
     "unit": "ns",
     "samples": 4743,
-    "wire_smoothed": 6474183
+    "wire_smoothed": 6205691
   },
   "throughput": {
     "window_s": 5,
@@ -110,7 +103,7 @@
   },
   "buffer": {
     "enabled": true,
-    "capacity_packets": 4096,
+    "capacity_packets": 65536,
     "playout_delay_ns": 40000000,
     "admitted": 4744,
     "delivered": 4744,
@@ -118,13 +111,12 @@
     "overflow_dropped": 0,
     "expired_missing": 256,
     "occupancy_peak_packets": 40,
-    "occupancy_mean_packets": 31.931674,
+    "occupancy_mean_packets": 31.730158,
     "occupancy_end_packets": 0
   },
   "completeness": {
     "all_offers_resolved": true,
     "stats_queue_overflow": false,
-    "percentiles_valid": true,
     "checks": []
   }
 }

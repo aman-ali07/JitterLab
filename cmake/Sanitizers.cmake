@@ -21,13 +21,12 @@ function(jitterlab_apply_sanitizers target)
   string(JOIN "," _jitterlab_sanitizer_flags ${_jitterlab_sanitizer_list})
   set(_jitterlab_sanitizer_compile_options
     -fsanitize=${_jitterlab_sanitizer_flags}
+    -fno-sanitize-recover=all
     -fno-omit-frame-pointer
     -g
     -O1)
-  if("address" IN_LIST _jitterlab_sanitizer_list OR
-     "undefined" IN_LIST _jitterlab_sanitizer_list)
-    list(APPEND _jitterlab_sanitizer_compile_options -fno-sanitize-recover=all)
-  endif()
   target_compile_options(${target} PRIVATE ${_jitterlab_sanitizer_compile_options})
-  target_link_options(${target} PRIVATE -fsanitize=${_jitterlab_sanitizer_flags})
+  target_link_options(${target} PRIVATE
+    -fsanitize=${_jitterlab_sanitizer_flags}
+    -fno-sanitize-recover=all)
 endfunction()

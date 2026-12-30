@@ -11,7 +11,9 @@
 #include <iomanip>
 #include <locale>
 #include <optional>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -37,18 +39,139 @@ std::string fmt6(double value) {
   return format_fixed_6(value);
 }
 
-std::string opt_u64_text(const std::optional<std::uint64_t>& value) {
-  return value ? std::to_string(*value) : "null";
-}
-
-std::string opt_double_text(const std::optional<double>& value) {
-  return value ? fmt6(*value) : "null";
-}
-
 std::string bool_text(bool value) { return value ? "true" : "false"; }
 
 bool opt_finite(const std::optional<double>& value) {
   return !value.has_value() || std::isfinite(*value);
+}
+
+// ------------------------------- Table helpers -------------------------------
+
+constexpr std::size_t kTableWidth = 79;
+
+// Report data parsed from arbitrary UTF-8 strings must never leak non-ASCII or control
+// bytes into the ASCII-only human renderer.
+std::string ascii_safe(const std::string& value) {
+  std::string out;
+  out.reserve(value.size());
+  for (const char ch : value) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c >= 0x20 && c <= 0x7e) {
+      out.push_back(ch);
+    } else {
+      out.push_back('?');
+    }
+  }
+  return out;
+}
+
+// Locale-independent fixed-decimal text for table values (display only; JSON/CSV use
+// format_fixed_6). Normalizes negative zero.
+std::string format_table_fixed(double value, int decimals) {
+  if (!std::isfinite(value)) {
+    return "non-finite";
+  }
+  if (value == 0.0) {
+    value = 0.0;
+  }
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << std::fixed << std::setprecision(decimals) << value;
+  std::string text = out.str();
+  if (!text.empty() && text.front() == '-' &&
+      text.find_first_not_of("-0.") == std::string::npos) {
+    text.erase(text.begin());
+  }
+  return text;
+}
+
+std::string table_u64(std::uint64_t value) { return std::to_string(value); }
+
+std::string table_opt_u64(const std::optional<std::uint64_t>& value) {
+  return value ? std::to_string(*value) : "n/a";
+}
+
+std::string table_ns_to_ms_u64(const std::optional<std::uint64_t>& value) {
+  return value ? format_table_fixed(static_cast<double>(*value) / 1e6, 3) : "n/a";
+}
+
+std::string table_ns_to_ms_double(const std::optional<double>& value) {
+  return value ? format_table_fixed(*value / 1e6, 3) : "n/a";
+}
+
+std::string table_percent(const std::optional<double>& value) {
+  return value ? format_table_fixed(*value * 100.0, 2) + "%" : "n/a";
+}
+
+std::string table_fixed3(double value) { return format_table_fixed(value, 3); }
+
+std::string table_opt_fixed3(const std::optional<double>& value) {
+  return value ? format_table_fixed(*value, 3) : "n/a";
+}
+
+// Appends a logical line wrapped to <=79 columns. Continuation lines keep the original
+// indentation plus two spaces. No line ever exceeds kTableWidth bytes.
+void append_table_line(std::ostringstream& out, const std::string& line) {
+  if (line.size() <= kTableWidth) {
+    out << line << '\n';
+    return;
+  }
+  std::size_t indent_len = 0;
+  while (indent_len < line.size() && line[indent_len] == ' ' && indent_len < 8) {
+    ++indent_len;
+  }
+  const std::string first_prefix = line.substr(0, indent_len);
+  const std::string continuation_prefix = first_prefix + "  ";
+  std::vector<std::string> tokens;
+  std::size_t pos = indent_len;
+  while (pos < line.size()) {
+    while (pos < line.size() && line[pos] == ' ') {
+      ++pos;
+    }
+    if (pos >= line.size()) {
+      break;
+    }
+    const std::size_t space = line.find(' ', pos);
+    if (space == std::string::npos) {
+      tokens.push_back(line.substr(pos));
+      break;
+    }
+    tokens.push_back(line.substr(pos, space - pos));
+    pos = space + 1;
+  }
+  std::string current = first_prefix;
+  bool has_token = false;
+  auto flush = [&]() {
+    out << current << '\n';
+    current = continuation_prefix;
+    has_token = false;
+  };
+  for (const std::string& token : tokens) {
+    // Hard-split a token that cannot fit on a fresh continuation line.
+    const std::size_t max_payload =
+        kTableWidth > continuation_prefix.size() ? kTableWidth - continuation_prefix.size()
+                                                 : 1;
+    std::size_t offset = 0;
+    while (offset < token.size()) {
+      const std::string piece = token.substr(offset, max_payload);
+      offset += piece.size();
+      const std::size_t separator = has_token ? 1 : 0;
+      if (current.size() + separator + piece.size() > kTableWidth) {
+        flush();
+      }
+      if (has_token) {
+        current.push_back(' ');
+      }
+      current += piece;
+      has_token = true;
+      if (offset < token.size()) {
+        flush();
+      }
+    }
+  }
+  if (has_token || current != first_prefix) {
+    out << current << '\n';
+  }
 }
 
 // ------------------------------- Validation ----------------------------------
@@ -64,8 +187,8 @@ std::vector<std::string> collect_display_failures(const Report& report) {
   if (report.completeness.stats_queue_overflow) {
     failures.push_back("completeness.stats_queue_overflow is true");
   }
-  if (!report.completeness.percentiles_valid) {
-    failures.push_back("completeness.percentiles_valid is false");
+  if (!report.latency.percentiles_valid) {
+    failures.push_back("latency.percentiles_valid is false");
   }
   for (const std::string& check : report.completeness.checks) {
     if (std::find(failures.begin(), failures.end(), check) == failures.end()) {
@@ -86,12 +209,13 @@ const char* const kCsvHeader =
     "schema_version,status,topology,thread_count,protocol_version,model_version,"
     "rate_pps,duration_s,payload_bytes,seed,loss_bp,burst_loss_bp,burst_length,"
     "delay_ns,jitter_ns,reorder_bp,playout_delay_ns,buffer_capacity_packets,"
-    "offered,planned_loss_drops,planned_burst_drops,planned_reorder_pairs,"
-    "send_attempts,sent_ok,send_errors,"
+    "offered,planned_loss_drops,planned_burst_drops,planned_reorder_eligible_pairs,"
+    "planned_reorder_pairs,send_attempts,sent_ok,send_errors,"
     "scheduler_late_sends,scheduler_lateness_mean_ns,scheduler_lateness_max_ns,"
     "datagrams_total,invalid_total,foreign_session,valid_datagrams,unique_arrivals,"
     "duplicates,out_of_order,stale_outside_window,admission_drops,clock_violations,"
-    "delivered,lost,expired_missing,late_dropped,overflow_dropped,"
+    "delivered,lost,expired_missing,late_dropped,delivery_buffer_overflow_dropped,"
+    "delivered_out_of_order,ordered_delivery_ratio,"
     "wire_loss_ratio,wire_delivery_ratio,offered_loss_ratio,delivery_ratio,"
     "wire_samples,wire_mean_ns,wire_p50_ns,wire_p95_ns,wire_p99_ns,wire_max_ns,"
     "delivery_samples,delivery_mean_ns,delivery_p50_ns,delivery_p95_ns,delivery_p99_ns,delivery_max_ns,"
@@ -100,6 +224,41 @@ const char* const kCsvHeader =
     "buffer_enabled,buffer_admitted,buffer_delivered,buffer_late_dropped,"
     "buffer_overflow_dropped,buffer_expired_missing,buffer_occupancy_peak_packets,"
     "buffer_occupancy_mean_packets,buffer_occupancy_end_packets,percentiles_valid";
+
+// Splits the fixed header so a programming mismatch (duplicate column name or wrong
+// column count) fails loudly instead of emitting a silently malformed CSV.
+std::vector<std::string> csv_header_fields() {
+  std::vector<std::string> fields;
+  std::string current;
+  for (const char* p = kCsvHeader;; ++p) {
+    if (*p == ',' || *p == '\0') {
+      fields.push_back(current);
+      current.clear();
+      if (*p == '\0') {
+        break;
+      }
+    } else {
+      current.push_back(*p);
+    }
+  }
+  return fields;
+}
+
+void verify_csv_shape(std::size_t row_columns) {
+  static const std::vector<std::string> header = csv_header_fields();
+  static const bool header_valid = []() {
+    std::set<std::string> seen;
+    for (const std::string& name : header) {
+      if (!seen.insert(name).second) {
+        return false;
+      }
+    }
+    return true;
+  }();
+  if (!header_valid || header.size() != row_columns) {
+    throw std::logic_error("internal CSV header/row column mismatch");
+  }
+}
 
 std::string csv_text(const std::string& value) {
   bool needs_quotes = false;
@@ -136,34 +295,100 @@ std::string csv_opt_double(const std::optional<double>& value) {
 
 // ------------------------------- Comparison ----------------------------------
 
-std::optional<double> delta_opt_u64(const std::optional<std::uint64_t>& baseline,
-                                    const std::optional<std::uint64_t>& candidate) {
+__extension__ typedef __int128 i128;
+__extension__ typedef unsigned __int128 u128;
+
+std::string signed_u64_delta(std::uint64_t baseline, std::uint64_t candidate) {
+  if (candidate >= baseline) {
+    return std::to_string(candidate - baseline);
+  }
+  return "-" + std::to_string(baseline - candidate);
+}
+
+std::optional<std::string> delta_u64(std::uint64_t baseline, std::uint64_t candidate) {
+  return signed_u64_delta(baseline, candidate);
+}
+
+std::optional<std::string> delta_opt_u64(const std::optional<std::uint64_t>& baseline,
+                                         const std::optional<std::uint64_t>& candidate) {
   if (!baseline.has_value() || !candidate.has_value()) {
     return std::nullopt;
   }
-  return static_cast<double>(*candidate) - static_cast<double>(*baseline);
+  return signed_u64_delta(*baseline, *candidate);
 }
 
-std::optional<double> delta_opt_double(const std::optional<double>& baseline,
-                                       const std::optional<double>& candidate) {
+// Converts a 6-decimal report value to exact integer micro-units (round half away from
+// zero) so deltas are computed on exact decimal text rather than binary float rounding.
+bool double_to_micros(double value, i128& out) {
+  if (!std::isfinite(value)) {
+    return false;
+  }
+  const long double scaled = static_cast<long double>(value) * 1000000.0L;
+  const long double limit = 1.0e38L;
+  if (!(scaled > -limit && scaled < limit)) {
+    return false;
+  }
+  if (scaled >= 0.0L) {
+    out = static_cast<i128>(scaled + 0.5L);
+  } else {
+    out = -static_cast<i128>(-scaled + 0.5L);
+  }
+  return true;
+}
+
+std::string format_micros(i128 micros) {
+  bool negative = micros < 0;
+  u128 magnitude = negative ? static_cast<u128>(-micros) : static_cast<u128>(micros);
+  if (magnitude == 0) {
+    negative = false;
+  }
+  const u128 whole = magnitude / 1000000u;
+  const unsigned int fraction = static_cast<unsigned int>(magnitude % 1000000u);
+  std::string whole_text;
+  if (whole == 0) {
+    whole_text = "0";
+  } else {
+    u128 remaining = whole;
+    while (remaining > 0) {
+      whole_text.push_back(static_cast<char>('0' + static_cast<unsigned>(remaining % 10)));
+      remaining /= 10;
+    }
+    std::reverse(whole_text.begin(), whole_text.end());
+  }
+  char fraction_buffer[16];
+  std::snprintf(fraction_buffer, sizeof(fraction_buffer), "%06u", fraction);
+  std::string out;
+  if (negative) {
+    out.push_back('-');
+  }
+  out += whole_text;
+  out.push_back('.');
+  out += fraction_buffer;
+  return out;
+}
+
+std::optional<std::string> delta_opt_double(const std::optional<double>& baseline,
+                                            const std::optional<double>& candidate) {
   if (!baseline.has_value() || !candidate.has_value()) {
     return std::nullopt;
   }
-  return *candidate - *baseline;
+  i128 baseline_micros = 0;
+  i128 candidate_micros = 0;
+  if (!double_to_micros(*baseline, baseline_micros) ||
+      !double_to_micros(*candidate, candidate_micros)) {
+    return std::nullopt;
+  }
+  return format_micros(candidate_micros - baseline_micros);
 }
 
-std::optional<double> delta_u64(std::uint64_t baseline, std::uint64_t candidate) {
-  return static_cast<double>(candidate) - static_cast<double>(baseline);
-}
-
-std::optional<double> delta_double(double baseline, double candidate) {
-  return candidate - baseline;
+std::optional<std::string> delta_double(double baseline, double candidate) {
+  return delta_opt_double(std::optional<double>(baseline), std::optional<double>(candidate));
 }
 
 std::vector<ComparisonDelta> compute_deltas(const Report& baseline,
                                             const Report& candidate) {
   std::vector<ComparisonDelta> deltas;
-  deltas.reserve(27);
+  deltas.reserve(30);
   const Report& b = baseline;
   const Report& c = candidate;
 
@@ -179,6 +404,11 @@ std::vector<ComparisonDelta> compute_deltas(const Report& baseline,
   deltas.push_back({"buffer_overflow_dropped", true,
                     delta_u64(b.delivery.buffer_overflow_dropped,
                               c.delivery.buffer_overflow_dropped)});
+  deltas.push_back({"admission_drops", true,
+                    delta_u64(b.delivery.admission_drops, c.delivery.admission_drops)});
+  deltas.push_back({"delivered_out_of_order", true,
+                    delta_u64(b.delivery.delivered_out_of_order,
+                              c.delivery.delivered_out_of_order)});
   deltas.push_back({"wire_p50_ns", true, delta_opt_u64(b.latency.wire_p50, c.latency.wire_p50)});
   deltas.push_back({"wire_p95_ns", true, delta_opt_u64(b.latency.wire_p95, c.latency.wire_p95)});
   deltas.push_back({"wire_p99_ns", true, delta_opt_u64(b.latency.wire_p99, c.latency.wire_p99)});
@@ -210,6 +440,9 @@ std::vector<ComparisonDelta> compute_deltas(const Report& baseline,
   deltas.push_back({"delivery_ratio", false,
                     delta_opt_double(b.delivery.delivery_ratio,
                                      c.delivery.delivery_ratio)});
+  deltas.push_back({"ordered_delivery_ratio", false,
+                    delta_opt_double(b.delivery.ordered_delivery_ratio,
+                                     c.delivery.ordered_delivery_ratio)});
   deltas.push_back({"wire_mean_ns", false,
                     delta_opt_double(b.latency.wire_mean, c.latency.wire_mean)});
   deltas.push_back({"delivery_mean_ns", false,
@@ -248,6 +481,10 @@ bool lookup_metric(const Report& r, const std::string& field,
     out = static_cast<double>(r.delivery.late_dropped);
   } else if (field == "buffer_overflow_dropped") {
     out = static_cast<double>(r.delivery.buffer_overflow_dropped);
+  } else if (field == "admission_drops") {
+    out = static_cast<double>(r.delivery.admission_drops);
+  } else if (field == "delivered_out_of_order") {
+    out = static_cast<double>(r.delivery.delivered_out_of_order);
   } else if (field == "wire_p50_ns") {
     out = r.latency.wire_p50 ? std::optional<double>(static_cast<double>(*r.latency.wire_p50))
                              : std::nullopt;
@@ -289,6 +526,8 @@ bool lookup_metric(const Report& r, const std::string& field,
     out = r.delivery.offered_loss_ratio;
   } else if (field == "delivery_ratio") {
     out = r.delivery.delivery_ratio;
+  } else if (field == "ordered_delivery_ratio") {
+    out = r.delivery.ordered_delivery_ratio;
   } else if (field == "wire_mean_ns") {
     out = r.latency.wire_mean;
   } else if (field == "delivery_mean_ns") {
@@ -342,7 +581,6 @@ std::vector<std::string> validate_report(const Report& r) {
   inputs.invalid_magic = r.receiver.invalid_magic;
   inputs.invalid_version = r.receiver.invalid_version;
   inputs.invalid_flags = r.receiver.invalid_flags;
-  inputs.invalid_session = r.receiver.invalid_session;
   inputs.invalid_oversized = r.receiver.invalid_oversized;
   inputs.invalid_payload_size = r.receiver.invalid_payload_size;
   inputs.foreign_session = r.receiver.foreign_session;
@@ -422,25 +660,22 @@ std::vector<std::string> validate_report(const Report& r) {
     failures.push_back("config: buffer_capacity_packets must be in [1, 1048576]");
   }
 
-  // Environment metadata must be present and non-empty.
-  auto require_environment_field = [&](const char* name, const std::string& value) {
-    if (value.empty()) {
-      failures.push_back(std::string("environment: ") + name + " must not be empty");
-    }
-  };
-  require_environment_field("os", r.environment.os);
-  require_environment_field("kernel", r.environment.kernel);
-  require_environment_field("arch", r.environment.arch);
-  require_environment_field("compiler", r.environment.compiler);
-  require_environment_field("build_type", r.environment.build_type);
-  require_environment_field("sanitizers", r.environment.sanitizers);
-  if (r.environment.logical_cpus < 1) {
-    failures.push_back("environment: logical_cpus must be >= 1");
-  }
-
   // Scheduling plan and lateness consistency.
+  if (r.traffic.planned_reorder_eligible_pairs > r.traffic.offered / 2) {
+    failures.push_back("traffic.planned_reorder_eligible_pairs > traffic.offered / 2");
+  }
+  if (r.traffic.planned_reorder_pairs > r.traffic.planned_reorder_eligible_pairs) {
+    failures.push_back(
+        "traffic.planned_reorder_pairs > traffic.planned_reorder_eligible_pairs");
+  }
   if (r.traffic.planned_reorder_pairs > r.traffic.offered / 2) {
     failures.push_back("traffic.planned_reorder_pairs > traffic.offered / 2");
+  }
+  if (complete && r.traffic.send_errors != 0) {
+    failures.push_back("complete run: traffic.send_errors > 0");
+  }
+  if (r.delivery.delivered_out_of_order > r.delivery.delivered) {
+    failures.push_back("delivery.delivered_out_of_order > delivery.delivered");
   }
   // scheduler_late_sends counts a subset of send attempts (t_send > t_due).
   if (r.traffic.scheduler_late_sends > r.traffic.send_attempts) {
@@ -592,15 +827,31 @@ std::vector<std::string> validate_report(const Report& r) {
     }
   }
 
+  // Mean occupancy is a time-weighted average over the active interval; it is unavailable
+  // when packets remain buffered (residual > 0) or no active interval existed.
+  if (r.buffer.occupancy_mean_packets.has_value()) {
+    const double mean = *r.buffer.occupancy_mean_packets;
+    if (std::isfinite(mean) && mean < 0.0) {
+      failures.push_back("buffer.occupancy_mean_packets must be >= 0");
+    }
+    if (buffered && r.buffer.occupancy_end_packets.has_value() &&
+        *r.buffer.occupancy_end_packets > 0) {
+      failures.push_back(
+          "buffer.occupancy_mean_packets must be null when occupancy_end_packets > 0");
+    }
+    if (buffered && r.buffer.occupancy_peak_packets.has_value() &&
+        *r.buffer.occupancy_peak_packets == 0 && mean > 0.0) {
+      failures.push_back(
+          "buffer.occupancy_mean_packets must be 0 when occupancy_peak_packets == 0");
+    }
+  }
+
   // Latency and jitter model invariants.
   if (r.latency.unit != "ns") {
     failures.push_back("latency.unit != \"ns\"");
   }
   if (r.jitter.unit != "ns") {
     failures.push_back("jitter.unit != \"ns\"");
-  }
-  if (r.latency.percentiles_valid != r.completeness.percentiles_valid) {
-    failures.push_back("latency.percentiles_valid != completeness.percentiles_valid");
   }
 
   auto check_scope = [&](const char* scope, std::uint64_t samples, bool percentiles_valid,
@@ -640,6 +891,17 @@ std::vector<std::string> validate_report(const Report& r) {
               r.latency.delivery_p50, r.latency.delivery_p95, r.latency.delivery_p99,
               r.latency.delivery_max);
 
+  const std::uint64_t max_jitter_samples =
+      r.receiver.unique_arrivals == 0 ? 0 : r.receiver.unique_arrivals - 1;
+  if (r.latency.wire_samples > r.receiver.unique_arrivals) {
+    failures.push_back("latency.wire_samples > receiver.unique_arrivals");
+  }
+  if (r.latency.delivery_samples > r.delivery.delivered) {
+    failures.push_back("latency.delivery_samples > delivery.delivered");
+  }
+  if (r.jitter.samples > max_jitter_samples) {
+    failures.push_back("jitter.samples > unique_arrivals - 1");
+  }
   if (complete) {
     if (r.latency.wire_samples != r.receiver.unique_arrivals) {
       failures.push_back("complete run: latency.wire_samples != receiver.unique_arrivals");
@@ -647,9 +909,7 @@ std::vector<std::string> validate_report(const Report& r) {
     if (r.latency.delivery_samples != r.delivery.delivered) {
       failures.push_back("complete run: latency.delivery_samples != delivery.delivered");
     }
-    const std::uint64_t expected_jitter_samples =
-        r.receiver.unique_arrivals == 0 ? 0 : r.receiver.unique_arrivals - 1;
-    if (r.jitter.samples != expected_jitter_samples) {
+    if (r.jitter.samples != max_jitter_samples) {
       failures.push_back("complete run: jitter.samples != unique_arrivals - 1");
     }
   }
@@ -737,7 +997,8 @@ std::vector<std::string> validate_report(const Report& r) {
   if (!opt_finite(r.delivery.wire_loss_ratio) ||
       !opt_finite(r.delivery.wire_delivery_ratio) ||
       !opt_finite(r.delivery.offered_loss_ratio) ||
-      !opt_finite(r.delivery.delivery_ratio)) {
+      !opt_finite(r.delivery.delivery_ratio) ||
+      !opt_finite(r.delivery.ordered_delivery_ratio)) {
     failures.push_back("delivery contains a non-finite ratio");
   }
   if (!opt_finite(r.latency.wire_mean) || !opt_finite(r.latency.delivery_mean)) {
@@ -782,6 +1043,22 @@ std::vector<std::string> validate_report(const Report& r) {
   check_ratio(r.delivery.delivery_ratio,
               safe_ratio(r.delivery.delivered, r.traffic.offered),
               "delivery.delivery_ratio", "delivered / offered");
+  if (r.delivery.delivered_out_of_order <= r.delivery.delivered) {
+    std::optional<double> ordered;
+    if (r.delivery.delivered > 0) {
+      ordered = safe_ratio(r.delivery.delivered - r.delivery.delivered_out_of_order,
+                           r.delivery.delivered);
+    }
+    check_ratio(r.delivery.ordered_delivery_ratio, ordered,
+                "delivery.ordered_delivery_ratio",
+                "(delivered - delivered_out_of_order) / delivered");
+  }
+  if (r.delivery.ordered_delivery_ratio.has_value()) {
+    const double ordered = *r.delivery.ordered_delivery_ratio;
+    if (std::isfinite(ordered) && (ordered < 0.0 || ordered > 1.0)) {
+      failures.push_back("delivery.ordered_delivery_ratio must be in [0, 1]");
+    }
+  }
 
   return failures;
 }
@@ -796,7 +1073,7 @@ bool report_is_complete_and_consistent(const Report& report) {
   if (report.completeness.stats_queue_overflow) {
     return false;
   }
-  if (!report.completeness.percentiles_valid) {
+  if (!report.latency.percentiles_valid) {
     return false;
   }
   if (!report.completeness.checks.empty()) {
@@ -813,154 +1090,167 @@ std::string render_report_table(const Report& r) {
 
   std::ostringstream out;
   out.imbue(std::locale::classic());
-  out << "JitterLab benchmark report\n";
-  out << "Status: " << r.status << "\n";
+  auto line = [&](const std::string& text) { append_table_line(out, text); };
+
+  line("JitterLab benchmark report");
+  line("Status: " + ascii_safe(r.status));
   if (clean) {
-    out << "Result: COMPLETE\n";
+    line("Result: COMPLETE");
   } else {
-    out << "Result: NOT A VALID COMPLETE RESULT\n";
-    out << "WARNING: do not treat this output as a completed benchmark result";
+    line("Result: NOT A VALID COMPLETE RESULT");
+    std::string warning =
+        "WARNING: do not treat this output as a completed benchmark result";
     if (r.status != "completed") {
-      out << " (status: " << r.status << ")";
+      warning += " (status: " + ascii_safe(r.status) + ")";
     }
     if (!failures.empty()) {
-      out << " (" << failures.size() << " failed check"
-          << (failures.size() == 1 ? "" : "s") << ")";
+      warning += " (" + std::to_string(failures.size()) + " failed check" +
+                 (failures.size() == 1 ? "" : "s") + ")";
     }
-    out << "\n";
+    line(warning);
   }
-  out << "\n";
+  line("");
 
-  out << "Provenance:\n";
-  out << "  Network path: " << r.method.network_path << "\n";
-  out << "  Impairment: " << r.method.impairment_placement
-      << " (sender-side simulated impairment before sendto, not a measured network effect)\n";
-  out << "  Clock: " << r.method.clock
-      << " (same-host monotonic latency; includes simulated delay/jitter/queueing)\n";
-  out << "  Topology: " << r.threading.topology << " (" << r.threading.thread_count
-      << " threads";
+  line("Provenance:");
+  line("  Network path: " + ascii_safe(r.method.network_path));
+  line("  Impairment: " + ascii_safe(r.method.impairment_placement) +
+       " (sender-side simulated impairment before sendto, not a measured network effect)");
+  line("  Clock: " + ascii_safe(r.method.clock) +
+       " (same-host monotonic latency; includes simulated delay/jitter/queueing)");
+  std::string topology_line = "  Topology: " + ascii_safe(r.threading.topology) + " (" +
+                              std::to_string(r.threading.thread_count) + " threads";
   if (r.threading.topology == "raw") {
-    out << "; raw: no jitter buffer, unique arrivals delivered at t_recv)\n";
+    topology_line += "; raw: no jitter buffer, unique arrivals delivered at t_recv)";
   } else {
-    out << "; buffered: jitter buffer enabled, delivery latency includes playout delay)\n";
+    topology_line +=
+        "; buffered: jitter buffer enabled, delivery latency includes playout delay)";
   }
-  out << "  Percentiles: " << r.method.percentile_method
-      << "; jitter estimator: " << r.method.jitter_estimator << "\n";
-  out << "  Protocol version: " << r.method.protocol_version
-      << "; model version: " << r.method.model_version
-      << "; schema version: " << r.schema_version << "\n";
-  out << "\n";
+  line(topology_line);
+  line("  Percentiles: " + ascii_safe(r.method.percentile_method) +
+       "; jitter estimator: " + ascii_safe(r.method.jitter_estimator));
+  line("  Protocol version: " + std::to_string(r.method.protocol_version) +
+       "; model version: " + std::to_string(r.method.model_version) +
+       "; schema version: " + std::to_string(r.schema_version));
+  line("");
 
-  out << "Configuration:\n";
-  out << "  rate_pps=" << r.config.rate_pps << " duration_s=" << r.config.duration_s
-      << " payload_bytes=" << r.config.payload_bytes << " seed=" << r.config.seed << "\n";
-  out << "  loss_bp=" << r.config.loss_bp << " burst_loss_bp=" << r.config.burst_loss_bp
-      << " burst_length=" << r.config.burst_length << " delay_ns=" << r.config.delay_ns
-      << " jitter_ns=" << r.config.jitter_ns << " reorder_bp=" << r.config.reorder_bp
-      << "\n";
-  out << "  playout_delay_ns=" << r.config.playout_delay_ns
-      << " buffer_capacity_packets=" << r.config.buffer_capacity_packets << "\n";
-  out << "\n";
+  line("Configuration:");
+  line("  rate_pps=" + std::to_string(r.config.rate_pps) +
+       " duration_s=" + std::to_string(r.config.duration_s) +
+       " payload_bytes=" + std::to_string(r.config.payload_bytes) +
+       " seed=" + std::to_string(r.config.seed));
+  line("  loss_bp=" + std::to_string(r.config.loss_bp) +
+       " burst_loss_bp=" + std::to_string(r.config.burst_loss_bp) +
+       " burst_length=" + std::to_string(r.config.burst_length) +
+       " delay_ns=" + std::to_string(r.config.delay_ns) +
+       " jitter_ns=" + std::to_string(r.config.jitter_ns) +
+       " reorder_bp=" + std::to_string(r.config.reorder_bp));
+  line("  playout_delay_ns=" + std::to_string(r.config.playout_delay_ns) +
+       " buffer_capacity_packets=" + std::to_string(r.config.buffer_capacity_packets));
+  line("");
 
-  out << "Traffic (sender):\n";
-  out << "  offered=" << r.traffic.offered
-      << " planned_loss_drops=" << r.traffic.planned_loss_drops
-      << " planned_burst_drops=" << r.traffic.planned_burst_drops
-      << " planned_reorder_pairs=" << r.traffic.planned_reorder_pairs
-      << " send_attempts=" << r.traffic.send_attempts << "\n";
-  out << "  sent_ok=" << r.traffic.sent_ok << " send_errors=" << r.traffic.send_errors
-      << " scheduler_late_sends=" << r.traffic.scheduler_late_sends << "\n";
-  out << "  scheduler_lateness_mean_ns="
-      << opt_double_text(r.traffic.scheduler_lateness_mean_ns)
-      << " scheduler_lateness_max_ns="
-      << opt_u64_text(r.traffic.scheduler_lateness_max_ns) << "\n";
-  out << "\n";
+  line("Traffic (sender):");
+  line("  offered=" + table_u64(r.traffic.offered) +
+       " planned_loss_drops=" + table_u64(r.traffic.planned_loss_drops) +
+       " planned_burst_drops=" + table_u64(r.traffic.planned_burst_drops) +
+       " planned_reorder_eligible_pairs=" +
+       table_u64(r.traffic.planned_reorder_eligible_pairs) +
+       " planned_reorder_pairs=" + table_u64(r.traffic.planned_reorder_pairs));
+  line("  send_attempts=" + table_u64(r.traffic.send_attempts) +
+       " sent_ok=" + table_u64(r.traffic.sent_ok) +
+       " send_errors=" + table_u64(r.traffic.send_errors) +
+       " scheduler_late_sends=" + table_u64(r.traffic.scheduler_late_sends));
+  line("  scheduler_lateness_mean_ms=" +
+       table_ns_to_ms_double(r.traffic.scheduler_lateness_mean_ns) +
+       " scheduler_lateness_max_ms=" +
+       table_ns_to_ms_u64(r.traffic.scheduler_lateness_max_ns));
+  line("");
 
-  out << "Receiver (wire):\n";
-  out << "  datagrams_total=" << r.receiver.datagrams_total
-      << " invalid_short=" << r.receiver.invalid_short
-      << " invalid_magic=" << r.receiver.invalid_magic
-      << " invalid_version=" << r.receiver.invalid_version << "\n";
-  out << "  invalid_flags=" << r.receiver.invalid_flags
-      << " invalid_session=" << r.receiver.invalid_session
-      << " invalid_oversized=" << r.receiver.invalid_oversized
-      << " invalid_payload_size=" << r.receiver.invalid_payload_size
-      << " foreign_session=" << r.receiver.foreign_session << "\n";
-  out << "  valid_datagrams=" << r.receiver.valid_datagrams
-      << " unique_arrivals=" << r.receiver.unique_arrivals
-      << " duplicates=" << r.receiver.duplicates
-      << " out_of_order=" << r.receiver.out_of_order << "\n";
-  out << "  stale_outside_window=" << r.receiver.stale_outside_window
-      << " admission_drops=" << r.receiver.admission_drops
-      << " clock_violations=" << r.receiver.clock_violations << "\n";
-  out << "\n";
+  line("Receiver (wire):");
+  line("  datagrams_total=" + table_u64(r.receiver.datagrams_total) +
+       " invalid_short=" + table_u64(r.receiver.invalid_short) +
+       " invalid_magic=" + table_u64(r.receiver.invalid_magic) +
+       " invalid_version=" + table_u64(r.receiver.invalid_version));
+  line("  invalid_flags=" + table_u64(r.receiver.invalid_flags) +
+       " invalid_oversized=" + table_u64(r.receiver.invalid_oversized) +
+       " invalid_payload_size=" + table_u64(r.receiver.invalid_payload_size) +
+       " foreign_session=" + table_u64(r.receiver.foreign_session));
+  line("  valid_datagrams=" + table_u64(r.receiver.valid_datagrams) +
+       " unique_arrivals=" + table_u64(r.receiver.unique_arrivals) +
+       " duplicates=" + table_u64(r.receiver.duplicates) +
+       " out_of_order=" + table_u64(r.receiver.out_of_order));
+  line("  stale_outside_window=" + table_u64(r.receiver.stale_outside_window) +
+       " admission_drops=" + table_u64(r.receiver.admission_drops) +
+       " clock_violations=" + table_u64(r.receiver.clock_violations));
+  line("");
 
-  out << "Delivery:\n";
-  out << "  delivered=" << r.delivery.delivered << " lost=" << r.delivery.lost
-      << " expired_missing=" << r.delivery.expired_missing
-      << " late_dropped=" << r.delivery.late_dropped << "\n";
-  out << "  buffer_overflow_dropped=" << r.delivery.buffer_overflow_dropped
-      << " admission_drops=" << r.delivery.admission_drops << "\n";
-  out << "  wire_loss_ratio=" << opt_double_text(r.delivery.wire_loss_ratio)
-      << " wire_delivery_ratio=" << opt_double_text(r.delivery.wire_delivery_ratio)
-      << " offered_loss_ratio=" << opt_double_text(r.delivery.offered_loss_ratio)
-      << " delivery_ratio=" << opt_double_text(r.delivery.delivery_ratio) << "\n";
-  out << "\n";
+  line("Delivery:");
+  line("  delivered=" + table_u64(r.delivery.delivered) +
+       " lost=" + table_u64(r.delivery.lost) +
+       " expired_missing=" + table_u64(r.delivery.expired_missing) +
+       " late_dropped=" + table_u64(r.delivery.late_dropped));
+  line("  buffer_overflow_dropped=" + table_u64(r.delivery.buffer_overflow_dropped) +
+       " admission_drops=" + table_u64(r.delivery.admission_drops) +
+       " delivered_out_of_order=" + table_u64(r.delivery.delivered_out_of_order));
+  line("  wire_loss_ratio=" + table_percent(r.delivery.wire_loss_ratio) +
+       " wire_delivery_ratio=" + table_percent(r.delivery.wire_delivery_ratio) +
+       " offered_loss_ratio=" + table_percent(r.delivery.offered_loss_ratio));
+  line("  delivery_ratio=" + table_percent(r.delivery.delivery_ratio) +
+       " ordered_delivery_ratio=" + table_percent(r.delivery.ordered_delivery_ratio));
+  line("");
 
-  out << "Latency (" << r.latency.unit << "):\n";
-  out << "  percentiles_valid=" << bool_text(r.latency.percentiles_valid) << "\n";
-  out << "  wire: samples=" << r.latency.wire_samples
-      << " mean=" << opt_double_text(r.latency.wire_mean)
-      << " p50=" << opt_u64_text(r.latency.wire_p50)
-      << " p95=" << opt_u64_text(r.latency.wire_p95)
-      << " p99=" << opt_u64_text(r.latency.wire_p99)
-      << " max=" << opt_u64_text(r.latency.wire_max) << "\n";
-  out << "  delivery: samples=" << r.latency.delivery_samples
-      << " mean=" << opt_double_text(r.latency.delivery_mean)
-      << " p50=" << opt_u64_text(r.latency.delivery_p50)
-      << " p95=" << opt_u64_text(r.latency.delivery_p95)
-      << " p99=" << opt_u64_text(r.latency.delivery_p99)
-      << " max=" << opt_u64_text(r.latency.delivery_max) << "\n";
-  out << "\n";
+  line("Latency (ms):");
+  line("  percentiles_valid=" + bool_text(r.latency.percentiles_valid));
+  line("  wire: samples=" + table_u64(r.latency.wire_samples) +
+       " mean=" + table_ns_to_ms_double(r.latency.wire_mean) +
+       " p50=" + table_ns_to_ms_u64(r.latency.wire_p50) +
+       " p95=" + table_ns_to_ms_u64(r.latency.wire_p95) +
+       " p99=" + table_ns_to_ms_u64(r.latency.wire_p99) +
+       " max=" + table_ns_to_ms_u64(r.latency.wire_max));
+  line("  delivery: samples=" + table_u64(r.latency.delivery_samples) +
+       " mean=" + table_ns_to_ms_double(r.latency.delivery_mean) +
+       " p50=" + table_ns_to_ms_u64(r.latency.delivery_p50) +
+       " p95=" + table_ns_to_ms_u64(r.latency.delivery_p95) +
+       " p99=" + table_ns_to_ms_u64(r.latency.delivery_p99) +
+       " max=" + table_ns_to_ms_u64(r.latency.delivery_max));
+  line("");
 
-  out << "Jitter (" << r.jitter.unit << "):\n";
-  out << "  samples=" << r.jitter.samples
-      << " wire_smoothed=" << opt_u64_text(r.jitter.wire_smoothed) << "\n";
-  out << "\n";
+  line("Jitter (ms):");
+  line("  samples=" + table_u64(r.jitter.samples) +
+       " wire_smoothed=" + table_ns_to_ms_u64(r.jitter.wire_smoothed));
+  line("");
 
-  out << "Throughput:\n";
-  out << "  window_s=" << r.throughput.window_s << "\n";
-  out << "  sent_payload_bytes_per_s=" << fmt6(r.throughput.sent_payload_bytes_per_s)
-      << " delivered_payload_bytes_per_s="
-      << fmt6(r.throughput.delivered_payload_bytes_per_s) << "\n";
-  out << "  sent_packets_per_s=" << fmt6(r.throughput.sent_packets_per_s)
-      << " delivered_packets_per_s=" << fmt6(r.throughput.delivered_packets_per_s) << "\n";
-  out << "\n";
+  line("Throughput:");
+  line("  window_s=" + std::to_string(r.throughput.window_s));
+  line("  sent_payload_bytes_per_s=" +
+       table_fixed3(r.throughput.sent_payload_bytes_per_s) +
+       " delivered_payload_bytes_per_s=" +
+       table_fixed3(r.throughput.delivered_payload_bytes_per_s));
+  line("  sent_packets_per_s=" + table_fixed3(r.throughput.sent_packets_per_s) +
+       " delivered_packets_per_s=" +
+       table_fixed3(r.throughput.delivered_packets_per_s));
+  line("");
 
-  out << "Buffer:\n";
-  out << "  enabled=" << bool_text(r.buffer.enabled)
-      << " capacity_packets=" << opt_u64_text(r.buffer.capacity_packets)
-      << " playout_delay_ns=" << r.buffer.playout_delay_ns << "\n";
-  out << "  admitted=" << opt_u64_text(r.buffer.admitted)
-      << " delivered=" << opt_u64_text(r.buffer.delivered)
-      << " late_dropped=" << opt_u64_text(r.buffer.late_dropped)
-      << " overflow_dropped=" << opt_u64_text(r.buffer.overflow_dropped)
-      << " expired_missing=" << opt_u64_text(r.buffer.expired_missing) << "\n";
-  out << "  occupancy_peak_packets=" << opt_u64_text(r.buffer.occupancy_peak_packets)
-      << " occupancy_mean_packets=" << opt_double_text(r.buffer.occupancy_mean_packets)
-      << " occupancy_end_packets=" << opt_u64_text(r.buffer.occupancy_end_packets) << "\n";
-  out << "\n";
+  line("Buffer:");
+  line("  enabled=" + bool_text(r.buffer.enabled) +
+       " capacity_packets=" + table_opt_u64(r.buffer.capacity_packets) +
+       " playout_delay_ns=" + table_u64(r.buffer.playout_delay_ns));
+  line("  admitted=" + table_opt_u64(r.buffer.admitted) +
+       " delivered=" + table_opt_u64(r.buffer.delivered) +
+       " late_dropped=" + table_opt_u64(r.buffer.late_dropped) +
+       " overflow_dropped=" + table_opt_u64(r.buffer.overflow_dropped) +
+       " expired_missing=" + table_opt_u64(r.buffer.expired_missing));
+  line("  occupancy_peak_packets=" + table_opt_u64(r.buffer.occupancy_peak_packets) +
+       " occupancy_mean_packets=" + table_opt_fixed3(r.buffer.occupancy_mean_packets) +
+       " occupancy_end_packets=" + table_opt_u64(r.buffer.occupancy_end_packets));
+  line("");
 
-  out << "Completeness:\n";
-  out << "  all_offers_resolved=" << bool_text(r.completeness.all_offers_resolved)
-      << " stats_queue_overflow=" << bool_text(r.completeness.stats_queue_overflow)
-      << " percentiles_valid=" << bool_text(r.completeness.percentiles_valid) << "\n";
-  out << "Completeness failures:\n";
-  if (failures.empty()) {
-    out << "  none\n";
-  } else {
+  line("Completeness:");
+  line("  all_offers_resolved=" + bool_text(r.completeness.all_offers_resolved) +
+       " stats_queue_overflow=" + bool_text(r.completeness.stats_queue_overflow));
+  if (!failures.empty()) {
+    line("Completeness failures:");
     for (const std::string& failure : failures) {
-      out << "  - " << failure << "\n";
+      line("  - " + ascii_safe(failure));
     }
   }
   return out.str();
@@ -969,11 +1259,10 @@ std::string render_report_table(const Report& r) {
 std::string render_report_csv(const Report& r) {
   const std::uint64_t invalid_total = r.receiver.invalid_short + r.receiver.invalid_magic +
                                       r.receiver.invalid_version + r.receiver.invalid_flags +
-                                      r.receiver.invalid_session +
                                       r.receiver.invalid_oversized +
                                       r.receiver.invalid_payload_size;
   std::vector<std::string> fields;
-  fields.reserve(76);
+  fields.reserve(79);
   fields.push_back(std::to_string(r.schema_version));
   fields.push_back(csv_text(r.status));
   fields.push_back(csv_text(r.threading.topology));
@@ -996,6 +1285,7 @@ std::string render_report_csv(const Report& r) {
   fields.push_back(std::to_string(r.traffic.offered));
   fields.push_back(std::to_string(r.traffic.planned_loss_drops));
   fields.push_back(std::to_string(r.traffic.planned_burst_drops));
+  fields.push_back(std::to_string(r.traffic.planned_reorder_eligible_pairs));
   fields.push_back(std::to_string(r.traffic.planned_reorder_pairs));
   fields.push_back(std::to_string(r.traffic.send_attempts));
   fields.push_back(std::to_string(r.traffic.sent_ok));
@@ -1020,6 +1310,8 @@ std::string render_report_csv(const Report& r) {
   fields.push_back(std::to_string(r.delivery.expired_missing));
   fields.push_back(std::to_string(r.delivery.late_dropped));
   fields.push_back(std::to_string(r.delivery.buffer_overflow_dropped));
+  fields.push_back(std::to_string(r.delivery.delivered_out_of_order));
+  fields.push_back(csv_opt_double(r.delivery.ordered_delivery_ratio));
   fields.push_back(csv_opt_double(r.delivery.wire_loss_ratio));
   fields.push_back(csv_opt_double(r.delivery.wire_delivery_ratio));
   fields.push_back(csv_opt_double(r.delivery.offered_loss_ratio));
@@ -1059,6 +1351,8 @@ std::string render_report_csv(const Report& r) {
 
   fields.push_back(bool_text(r.latency.percentiles_valid));
 
+  verify_csv_shape(fields.size());
+
   std::string row;
   for (std::size_t i = 0; i < fields.size(); ++i) {
     if (i != 0) {
@@ -1096,6 +1390,15 @@ ComparisonResult compare_reports(const Report& baseline, const Report& candidate
       mismatches.push_back(name);
     }
   };
+  auto check_equal_string = [&](const char* name, const std::string& b,
+                                const std::string& c) {
+    if (b != c) {
+      mismatches.push_back(name);
+    }
+  };
+  check_equal_u32("schema_version", baseline.schema_version, candidate.schema_version);
+  // Scenario configuration: everything except the comparison factors
+  // (playout_delay_ns, buffer_capacity_packets, threading.topology/thread_count).
   check_equal_u32("rate_pps", baseline.config.rate_pps, candidate.config.rate_pps);
   check_equal_u32("duration_s", baseline.config.duration_s, candidate.config.duration_s);
   check_equal_u32("payload_bytes", baseline.config.payload_bytes,
@@ -1109,10 +1412,31 @@ ComparisonResult compare_reports(const Report& baseline, const Report& candidate
   check_equal_u64("delay_ns", baseline.config.delay_ns, candidate.config.delay_ns);
   check_equal_u64("jitter_ns", baseline.config.jitter_ns, candidate.config.jitter_ns);
   check_equal_u32("reorder_bp", baseline.config.reorder_bp, candidate.config.reorder_bp);
+  // Method identity must match in full.
+  check_equal_string("method.network_path", baseline.method.network_path,
+                     candidate.method.network_path);
+  check_equal_string("method.impairment_placement",
+                     baseline.method.impairment_placement,
+                     candidate.method.impairment_placement);
+  check_equal_string("method.clock", baseline.method.clock, candidate.method.clock);
+  check_equal_string("method.percentile_method", baseline.method.percentile_method,
+                     candidate.method.percentile_method);
+  check_equal_string("method.jitter_estimator", baseline.method.jitter_estimator,
+                     candidate.method.jitter_estimator);
   check_equal_u32("method.protocol_version", baseline.method.protocol_version,
                   candidate.method.protocol_version);
   check_equal_u32("method.model_version", baseline.method.model_version,
                   candidate.method.model_version);
+  // Seeded impairment plan decisions must match so the traffic is identical.
+  check_equal_u64("traffic.planned_loss_drops", baseline.traffic.planned_loss_drops,
+                  candidate.traffic.planned_loss_drops);
+  check_equal_u64("traffic.planned_burst_drops", baseline.traffic.planned_burst_drops,
+                  candidate.traffic.planned_burst_drops);
+  check_equal_u64("traffic.planned_reorder_eligible_pairs",
+                  baseline.traffic.planned_reorder_eligible_pairs,
+                  candidate.traffic.planned_reorder_eligible_pairs);
+  check_equal_u64("traffic.planned_reorder_pairs", baseline.traffic.planned_reorder_pairs,
+                  candidate.traffic.planned_reorder_pairs);
 
   if (!mismatches.empty()) {
     std::string list;
@@ -1134,47 +1458,57 @@ ComparisonResult compare_reports(const Report& baseline, const Report& candidate
 std::string render_comparison_table(const ComparisonResult& comparison) {
   std::ostringstream out;
   out.imbue(std::locale::classic());
+  auto line = [&](const std::string& text) { append_table_line(out, text); };
   if (!comparison.compatible) {
-    out << "JitterLab comparison: INCOMPATIBLE\n";
-    out << "No comparison was produced.\n";
-    out << "Error: " << comparison.error << "\n";
+    line("JitterLab comparison: INCOMPATIBLE");
+    line("No comparison was produced.");
+    line("Error: " + ascii_safe(comparison.error));
     return out.str();
   }
 
   const Report& b = comparison.baseline;
   const Report& c = comparison.candidate;
-  out << "JitterLab comparison (delta = candidate - baseline)\n";
-  out << "Baseline: status=" << b.status << " topology=" << b.threading.topology << " ("
-      << b.threading.thread_count << " threads) playout_delay_ns="
-      << b.config.playout_delay_ns
-      << " buffer_capacity_packets=" << b.config.buffer_capacity_packets
-      << " seed=" << b.config.seed << "\n";
-  out << "Candidate: status=" << c.status << " topology=" << c.threading.topology << " ("
-      << c.threading.thread_count << " threads) playout_delay_ns="
-      << c.config.playout_delay_ns
-      << " buffer_capacity_packets=" << c.config.buffer_capacity_packets
-      << " seed=" << c.config.seed << "\n";
-  out << "Note: delta = candidate - baseline; null when either side is null.\n";
-  out << "Note: buffering trades ordering for added latency and possible drops; it is not a "
-         "universal improvement.\n\n";
+  line("JitterLab comparison (delta = candidate - baseline)");
+  line("Baseline: status=" + ascii_safe(b.status) + " topology=" +
+       ascii_safe(b.threading.topology) + " (" + std::to_string(b.threading.thread_count) +
+       " threads) playout_delay_ns=" + std::to_string(b.config.playout_delay_ns) +
+       " buffer_capacity_packets=" + std::to_string(b.config.buffer_capacity_packets) +
+       " seed=" + std::to_string(b.config.seed));
+  line("Candidate: status=" + ascii_safe(c.status) + " topology=" +
+       ascii_safe(c.threading.topology) + " (" + std::to_string(c.threading.thread_count) +
+       " threads) playout_delay_ns=" + std::to_string(c.config.playout_delay_ns) +
+       " buffer_capacity_packets=" + std::to_string(c.config.buffer_capacity_packets) +
+       " seed=" + std::to_string(c.config.seed));
+  line("Note: delta = candidate - baseline; null when either side is null.");
+  line("Note: buffering trades ordering for added latency and possible drops; it is not a "
+       "universal improvement.");
+  line("");
 
-  out << std::left << std::setw(34) << "Metric" << std::right << std::setw(18)
-      << "Baseline" << std::setw(18) << "Candidate" << std::setw(18) << "Delta" << "\n";
-  out << std::string(88, '-') << "\n";
-  for (const ComparisonDelta& delta : comparison.deltas) {
-    std::optional<double> baseline_value;
-    std::optional<double> candidate_value;
-    const bool found_baseline = lookup_metric(b, delta.field, baseline_value);
-    const bool found_candidate = lookup_metric(c, delta.field, candidate_value);
-    const std::string baseline_text =
-        found_baseline ? format_metric_value(delta.integer, baseline_value) : "?";
-    const std::string candidate_text =
-        found_candidate ? format_metric_value(delta.integer, candidate_value) : "?";
-    out << std::left << std::setw(34) << delta.field << std::right << std::setw(18)
-        << baseline_text << std::setw(18) << candidate_text << std::setw(18)
-        << format_metric_value(delta.integer, delta.value) << "\n";
+  std::string table_body;
+  {
+    std::ostringstream rows;
+    rows.imbue(std::locale::classic());
+    rows << std::left << std::setw(30) << "Metric" << std::right << ' ' << std::setw(15)
+         << "Baseline" << ' ' << std::setw(15) << "Candidate" << ' ' << std::setw(15)
+         << "Delta" << "\n";
+    rows << std::string(78, '-') << "\n";
+    for (const ComparisonDelta& delta : comparison.deltas) {
+      std::optional<double> baseline_value;
+      std::optional<double> candidate_value;
+      const bool found_baseline = lookup_metric(b, delta.field, baseline_value);
+      const bool found_candidate = lookup_metric(c, delta.field, candidate_value);
+      const std::string baseline_text =
+          found_baseline ? format_metric_value(delta.integer, baseline_value) : "?";
+      const std::string candidate_text =
+          found_candidate ? format_metric_value(delta.integer, candidate_value) : "?";
+      const std::string delta_text = delta.value.has_value() ? *delta.value : "null";
+      rows << std::left << std::setw(30) << ascii_safe(delta.field) << std::right << ' '
+           << std::setw(15) << baseline_text << ' ' << std::setw(15) << candidate_text
+           << ' ' << std::setw(15) << delta_text << "\n";
+    }
+    table_body = rows.str();
   }
-  return out.str();
+  return out.str() + table_body;
 }
 
 // ------------------------------- Atomic write --------------------------------

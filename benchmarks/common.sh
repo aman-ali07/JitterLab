@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Shared helpers for the JitterLab benchmark scripts. Sourced, never executed directly.
 
+# Default scratch staging root for benchmark/evaluation artifacts (never inside /home).
+JITTERLAB_STAGE_ROOT_DEFAULT="/tmp/opencode/jitterlab-results"
+
 # Refuse destructive paths outside the approved /tmp/opencode scratch area.
 jitterlab_require_tmp_subdir() {
   local path="$1"
@@ -95,6 +98,7 @@ def summary(path):
         "offered": traffic["offered"],
         "planned_loss_drops": traffic["planned_loss_drops"],
         "planned_burst_drops": traffic["planned_burst_drops"],
+        "planned_reorder_eligible_pairs": traffic["planned_reorder_eligible_pairs"],
         "planned_reorder_pairs": traffic["planned_reorder_pairs"],
     }
 
@@ -104,11 +108,13 @@ second = summary(sys.argv[2])
 if first == second:
     print(
         "config and planned counts identical: offered=%d planned_loss_drops=%d "
-        "planned_burst_drops=%d planned_reorder_pairs=%d"
+        "planned_burst_drops=%d planned_reorder_eligible_pairs=%d "
+        "planned_reorder_pairs=%d"
         % (
             first["offered"],
             first["planned_loss_drops"],
             first["planned_burst_drops"],
+            first["planned_reorder_eligible_pairs"],
             first["planned_reorder_pairs"],
         )
     )
@@ -119,6 +125,7 @@ for key in (
     "offered",
     "planned_loss_drops",
     "planned_burst_drops",
+    "planned_reorder_eligible_pairs",
     "planned_reorder_pairs",
 ):
     if first[key] != second[key]:

@@ -1,17 +1,19 @@
 #include "jitterlab/cli.hpp"
 
 #include <arpa/inet.h>
-#include <pthread.h>
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
-#include <ctime>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <locale>
 #include <map>
 #include <optional>
 #include <set>
@@ -19,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "jitterlab/impairment.hpp"
@@ -34,6 +37,7 @@ constexpr int kExitRuntime = 2;
 constexpr int kExitIntegrity = 3;
 constexpr int kExitSigint = 130;
 constexpr int kExitSigterm = 143;
+constexpr std::size_t kOutputWidth = 79;
 
 constexpr std::uint64_t kNsPerMs = 1000000ULL;
 constexpr const char* kVersion = "1.0.0";
@@ -48,81 +52,67 @@ int signal_exit_code(int sig) {
   return 0;
 }
 
-// Blocks SIGINT/SIGTERM in the calling thread (and threads spawned afterwards, which inherit the
-// mask) and consumes them synchronously in a joinable watcher thread via sigtimedwait. Avoids
-// reading signal-handler state from another thread (no data race).
-class SignalWatcher {
- public:
-  SignalWatcher() {
-    sigemptyset(&signal_set_);
-    sigaddset(&signal_set_, SIGINT);
-    sigaddset(&signal_set_, SIGTERM);
-    if (pthread_sigmask(SIG_BLOCK, &signal_set_, &old_mask_) != 0) {
-      throw std::runtime_error("failed to block SIGINT/SIGTERM");
-    }
-    try {
-      watcher_ = std::thread([this] { watch(); });
-    } catch (...) {
-      pthread_sigmask(SIG_SETMASK, &old_mask_, nullptr);
-      throw;
-    }
+std::string signal_name(int sig) {
+  if (sig == SIGINT) {
+    return "SIGINT";
   }
+  if (sig == SIGTERM) {
+    return "SIGTERM";
+  }
+  return "signal " + std::to_string(sig);
+}
 
-  ~SignalWatcher() { stop(); }
-
-  SignalWatcher(const SignalWatcher&) = delete;
-  SignalWatcher& operator=(const SignalWatcher&) = delete;
-
-  const std::atomic<bool>* cancel_flag() const { return &cancel_; }
-
-  int signal() const { return seen_signal_.load(); }
-
-  void stop() {
-    if (stopped_) {
+void write_wrapped_line(std::ostream& out, const std::string& line, std::size_t width) {
+  if (line.size() <= width) {
+    out << line << '\n';
+    return;
+  }
+  std::size_t pos = 0;
+  while (pos < line.size()) {
+    if (line.size() - pos <= width) {
+      out << line.substr(pos) << '\n';
       return;
     }
-    stop_.store(true);
-    if (watcher_.joinable()) {
-      watcher_.join();
+    const std::size_t limit = pos + width;
+    std::size_t cut = line.rfind(' ', limit);
+    if (cut == std::string::npos || cut <= pos) {
+      cut = limit;
     }
-    pthread_sigmask(SIG_SETMASK, &old_mask_, nullptr);
-    stopped_ = true;
-  }
-
- private:
-  void watch() {
-    const timespec timeout{0, 5 * 1000 * 1000};  // 5 ms poll so stop() is noticed promptly.
-    while (!stop_.load()) {
-      siginfo_t info{};
-      const int sig = sigtimedwait(&signal_set_, &info, &timeout);
-      if (sig == SIGINT || sig == SIGTERM) {
-        seen_signal_.store(sig);
-        cancel_.store(true);
-        return;
-      }
-      if (sig < 0 && (errno == EINTR || errno == EAGAIN)) {
-        continue;
-      }
-      if (sig < 0) {
-        return;
-      }
+    out << line.substr(pos, cut - pos) << '\n';
+    pos = cut;
+    while (pos < line.size() && line[pos] == ' ') {
+      ++pos;
     }
   }
+  if (line.empty()) {
+    out << '\n';
+  }
+}
 
-  sigset_t signal_set_{};
-  sigset_t old_mask_{};
-  bool stopped_ = false;
-  std::atomic<bool> cancel_ {false};
-  std::atomic<int> seen_signal_ {0};
-  std::atomic<bool> stop_ {false};
-  std::thread watcher_;
-};
+// Emits human-readable text with every line kept within the 79-column ASCII limit.
+void emit_wrapped(std::ostream& out, const std::string& text, std::size_t width = kOutputWidth) {
+  std::size_t pos = 0;
+  while (pos <= text.size()) {
+    const std::size_t newline = text.find('\n', pos);
+    if (newline == std::string::npos) {
+      if (pos < text.size()) {
+        write_wrapped_line(out, text.substr(pos), width);
+      }
+      break;
+    }
+    write_wrapped_line(out, text.substr(pos, newline - pos), width);
+    pos = newline + 1;
+    if (pos == text.size()) {
+      break;
+    }
+  }
+}
 
 using RawValues = std::map<std::string, std::string>;
 
 int usage_error(const std::string& message) {
-  std::cerr << "jitterlab: " << message << '\n'
-            << "Run 'jitterlab --help' for usage.\n";
+  emit_wrapped(std::cerr, "jitterlab: " + message);
+  emit_wrapped(std::cerr, "Run 'jitterlab --help' for usage.");
   return kExitUsage;
 }
 
@@ -147,7 +137,7 @@ bool parse_raw_args(int argc, char** argv, int start, const std::set<std::string
       return false;
     }
     if (out->find(name) != out->end()) {
-      *error = "duplicate flag (conflicting values): " + arg;
+      *error = "duplicate flag: " + arg;
       return false;
     }
     if (i + 1 >= argc) {
@@ -357,118 +347,250 @@ bool check_offered_cap(std::uint64_t rate, std::uint64_t duration, std::string* 
   return true;
 }
 
-std::string format_opt_double(const std::optional<double>& value, int precision) {
-  if (!value) {
-    return "null";
+std::string format_decimal(double value, int precision) {
+  if (!std::isfinite(value)) {
+    return "n/a";
   }
   std::ostringstream out;
-  out << std::fixed << std::setprecision(precision) << *value;
+  out.imbue(std::locale::classic());
+  out << std::fixed << std::setprecision(precision) << value;
   return out.str();
 }
 
+std::string format_opt_double(const std::optional<double>& value, int precision) {
+  return value ? format_decimal(*value, precision) : std::string("n/a");
+}
+
 std::string format_opt_u64(const std::optional<std::uint64_t>& value) {
-  return value ? std::to_string(*value) : std::string("null");
+  return value ? std::to_string(*value) : std::string("n/a");
+}
+
+std::string format_mean_ns_ms(const std::optional<double>& value_ns) {
+  if (!value_ns || !std::isfinite(*value_ns)) {
+    return "n/a";
+  }
+  return format_decimal(*value_ns / 1e6, 3);
+}
+
+std::string format_u64_ns_ms(const std::optional<std::uint64_t>& value_ns) {
+  if (!value_ns) {
+    return "n/a";
+  }
+  return format_decimal(static_cast<double>(*value_ns) / 1e6, 3);
+}
+
+std::string format_ratio_percent(const std::optional<double>& ratio) {
+  if (!ratio || !std::isfinite(*ratio)) {
+    return "n/a";
+  }
+  return format_decimal(*ratio * 100.0, 2) + "%";
 }
 
 void print_sender_summary(const SenderSummary& summary) {
-  std::cout << "JitterLab sender summary (sender-side impairment before sendto; no delivery "
-               "or wire-loss claim)\n"
-            << "session_id: " << summary.session_id << '\n'
-            << "offered: " << summary.offered << '\n'
-            << "planned_loss_drops: " << summary.planned_loss_drops << '\n'
-            << "planned_burst_drops: " << summary.planned_burst_drops << '\n'
-            << "send_attempts: " << summary.send_attempts << '\n'
-            << "sent_ok: " << summary.sent_ok << '\n'
-            << "send_errors: " << summary.send_errors << '\n'
-            << "scheduler_late_sends: " << summary.scheduler_late_sends << '\n'
-            << "scheduler_lateness_mean_ns: "
-            << format_opt_double(summary.scheduler_lateness_mean_ns, 2) << '\n'
-            << "scheduler_lateness_max_ns: " << format_opt_u64(summary.scheduler_lateness_max_ns)
-            << '\n';
+  emit_wrapped(std::cout,
+               "JitterLab sender summary (sender-side impairment before sendto; no delivery "
+               "or wire-loss claim)\n");
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << "session_id: " << summary.session_id << '\n'
+      << "offered: " << summary.offered << '\n'
+      << "planned_loss_drops: " << summary.planned_loss_drops << '\n'
+      << "planned_burst_drops: " << summary.planned_burst_drops << '\n'
+      << "planned_reorder_eligible_pairs: " << summary.planned_reorder_eligible_pairs << '\n'
+      << "planned_reorder_pairs: " << summary.planned_reorder_pairs << '\n'
+      << "send_attempts: " << summary.send_attempts << '\n'
+      << "sent_ok: " << summary.sent_ok << '\n'
+      << "send_errors: " << summary.send_errors << '\n'
+      << "scheduler_late_sends: " << summary.scheduler_late_sends << '\n'
+      << "scheduler_lateness_mean_ms: " << format_mean_ns_ms(summary.scheduler_lateness_mean_ns)
+      << '\n'
+      << "scheduler_lateness_max_ms: " << format_u64_ns_ms(summary.scheduler_lateness_max_ns)
+      << '\n';
+  emit_wrapped(std::cout, out.str());
 }
 
-void print_receiver_summary(const ReceiverSummary& summary) {
+void print_receiver_summary(const ReceiverSummary& summary,
+                            const std::uint32_t* configured_duration_s,
+                            const std::string& stop_reason) {
+  // Sum of the six structural invalid categories (no separate invalid_session field).
   const std::uint64_t invalid_total =
       summary.invalid_short + summary.invalid_magic + summary.invalid_version +
-      summary.invalid_flags + summary.invalid_oversized + summary.invalid_payload_size +
-      summary.invalid_session;
-  std::cout << "JitterLab receiver observational summary (standalone; sequence gaps are not "
-               "counted as packet loss and no end-to-end fraction is claimed)\n"
-            << "topology: " << (summary.buffered ? "buffered" : "raw") << '\n'
-            << "session_id: "
-            << (summary.has_session ? std::to_string(summary.session_id) : std::string("none"))
-            << '\n'
-            << "datagrams_total: " << summary.datagrams_total << '\n'
-            << "valid_datagrams: " << summary.valid_datagrams << '\n'
-            << "unique_arrivals: " << summary.unique_arrivals << '\n'
-            << "duplicates: " << summary.duplicates << '\n'
-            << "out_of_order: " << summary.out_of_order << '\n'
-            << "stale_outside_window: " << summary.stale_outside_window << '\n'
-            << "invalid_total: " << invalid_total << '\n'
-            << "invalid_short: " << summary.invalid_short << '\n'
-            << "invalid_magic: " << summary.invalid_magic << '\n'
-            << "invalid_version: " << summary.invalid_version << '\n'
-            << "invalid_flags: " << summary.invalid_flags << '\n'
-            << "invalid_oversized: " << summary.invalid_oversized << '\n'
-            << "invalid_payload_size: " << summary.invalid_payload_size << '\n'
-            << "invalid_session: " << summary.invalid_session << '\n'
-            << "foreign_session: " << summary.foreign_session << '\n'
-            << "admission_drops: " << summary.admission_drops << '\n'
-            << "clock_violations: " << summary.clock_violations << '\n';
+      summary.invalid_flags + summary.invalid_oversized + summary.invalid_payload_size;
+  emit_wrapped(std::cout,
+               "JitterLab receiver summary (standalone, observational; sequence gaps are not "
+               "loss and no end-to-end ratio is claimed)\n");
+  std::ostringstream out;
+  out.imbue(std::locale::classic());
+  out << "topology: " << (summary.buffered ? "buffered" : "raw") << '\n'
+      << "session_id: "
+      << (summary.has_session ? std::to_string(summary.session_id) : std::string("n/a")) << '\n'
+      << "configured_duration_s: "
+      << (configured_duration_s != nullptr ? std::to_string(*configured_duration_s)
+                                           : std::string("n/a"))
+      << '\n'
+      << "stop_reason: " << stop_reason << '\n'
+      << "datagrams_total: " << summary.datagrams_total << '\n'
+      << "valid_datagrams: " << summary.valid_datagrams << '\n'
+      << "unique_arrivals: " << summary.unique_arrivals << '\n'
+      << "duplicates: " << summary.duplicates << '\n'
+      << "out_of_order: " << summary.out_of_order << '\n'
+      << "stale_outside_window: " << summary.stale_outside_window << '\n'
+      << "invalid_total: " << invalid_total << '\n'
+      << "invalid_short: " << summary.invalid_short << '\n'
+      << "invalid_magic: " << summary.invalid_magic << '\n'
+      << "invalid_version: " << summary.invalid_version << '\n'
+      << "invalid_flags: " << summary.invalid_flags << '\n'
+      << "invalid_oversized: " << summary.invalid_oversized << '\n'
+      << "invalid_payload_size: " << summary.invalid_payload_size << '\n'
+      << "foreign_session: " << summary.foreign_session << '\n'
+      << "admission_drops: " << summary.admission_drops << '\n'
+      << "clock_violations: " << summary.clock_violations << '\n';
   if (summary.buffered) {
-    std::cout << "delivered: " << summary.delivered << '\n'
-              << "buffer_admitted: " << summary.buffer_admitted << '\n'
-              << "buffer_late_dropped: " << summary.buffer_late_dropped << '\n'
-              << "buffer_overflow_dropped: " << summary.buffer_overflow_dropped << '\n'
-              << "buffer_expired_missing: " << summary.buffer_expired_missing << '\n'
-              << "buffer_occupancy_peak_packets: "
-              << format_opt_u64(summary.occupancy_peak_packets) << '\n'
-              << "buffer_occupancy_mean_packets: "
-              << format_opt_double(summary.occupancy_mean_packets, 3) << '\n'
-              << "buffer_occupancy_end_packets: "
-              << format_opt_u64(summary.occupancy_end_packets) << '\n';
+    out << "delivered: " << summary.delivered << '\n'
+        << "delivered_out_of_order: " << summary.delivered_out_of_order << '\n'
+        << "ordered_delivery_ratio: " << format_ratio_percent(summary.ordered_delivery_ratio)
+        << '\n'
+        << "buffer_admitted: " << summary.buffer_admitted << '\n'
+        << "buffer_late_dropped: " << summary.buffer_late_dropped << '\n'
+        << "buffer_overflow_dropped: " << summary.buffer_overflow_dropped << '\n'
+        << "buffer_expired_missing: " << summary.buffer_expired_missing << '\n'
+        << "buffer_occupancy_peak_packets: " << format_opt_u64(summary.occupancy_peak_packets)
+        << '\n'
+        << "buffer_occupancy_mean_packets: "
+        << format_opt_double(summary.occupancy_mean_packets, 3) << '\n'
+        << "buffer_occupancy_end_packets: " << format_opt_u64(summary.occupancy_end_packets)
+        << '\n';
   }
-  std::cout << "percentiles_valid: " << (summary.percentiles_valid ? "true" : "false") << '\n'
-            << "wire_latency_samples: " << summary.wire_samples << '\n'
-            << "wire_latency_mean_ns: " << format_opt_double(summary.wire_mean_ns, 2) << '\n'
-            << "wire_latency_p50_ns: " << format_opt_u64(summary.wire_p50_ns) << '\n'
-            << "wire_latency_p95_ns: " << format_opt_u64(summary.wire_p95_ns) << '\n'
-            << "wire_latency_p99_ns: " << format_opt_u64(summary.wire_p99_ns) << '\n'
-            << "wire_latency_max_ns: " << format_opt_u64(summary.wire_max_ns) << '\n';
+  out << "percentiles_valid: " << (summary.percentiles_valid ? "true" : "false") << '\n'
+      << "wire_latency_samples: " << summary.wire_samples << '\n'
+      << "wire_latency_mean_ms: " << format_mean_ns_ms(summary.wire_mean_ns) << '\n'
+      << "wire_latency_p50_ms: " << format_u64_ns_ms(summary.wire_p50_ns) << '\n'
+      << "wire_latency_p95_ms: " << format_u64_ns_ms(summary.wire_p95_ns) << '\n'
+      << "wire_latency_p99_ms: " << format_u64_ns_ms(summary.wire_p99_ns) << '\n'
+      << "wire_latency_max_ms: " << format_u64_ns_ms(summary.wire_max_ns) << '\n';
   if (summary.buffered) {
-    std::cout << "delivery_latency_samples: " << summary.delivery_samples << '\n'
-              << "delivery_latency_mean_ns: " << format_opt_double(summary.delivery_mean_ns, 2)
-              << '\n'
-              << "delivery_latency_p50_ns: " << format_opt_u64(summary.delivery_p50_ns) << '\n'
-              << "delivery_latency_p95_ns: " << format_opt_u64(summary.delivery_p95_ns) << '\n'
-              << "delivery_latency_p99_ns: " << format_opt_u64(summary.delivery_p99_ns) << '\n'
-              << "delivery_latency_max_ns: " << format_opt_u64(summary.delivery_max_ns) << '\n';
+    out << "delivery_latency_samples: " << summary.delivery_samples << '\n'
+        << "delivery_latency_mean_ms: " << format_mean_ns_ms(summary.delivery_mean_ns) << '\n'
+        << "delivery_latency_p50_ms: " << format_u64_ns_ms(summary.delivery_p50_ns) << '\n'
+        << "delivery_latency_p95_ms: " << format_u64_ns_ms(summary.delivery_p95_ns) << '\n'
+        << "delivery_latency_p99_ms: " << format_u64_ns_ms(summary.delivery_p99_ns) << '\n'
+        << "delivery_latency_max_ms: " << format_u64_ns_ms(summary.delivery_max_ns) << '\n';
   }
-  std::cout << "wire_jitter_samples: " << summary.wire_jitter_samples << '\n'
-            << "wire_jitter_ns: " << format_opt_u64(summary.wire_jitter_ns) << '\n';
+  out << "wire_jitter_samples: " << summary.wire_jitter_samples << '\n'
+      << "wire_jitter_ms: " << format_u64_ns_ms(summary.wire_jitter_ns) << '\n';
+  emit_wrapped(std::cout, out.str());
 }
 
-// Prints the failed checks for a report that cannot be rendered as a normal result.
+// Prints failed checks for a report that cannot be rendered as a normal complete result.
 void print_report_failures(const std::string& label, const Report& report) {
   const std::vector<std::string> model_checks = validate_report(report);
-  std::cerr << "jitterlab " << label << ": report is not complete and consistent";
+  std::ostringstream out;
+  out << "jitterlab " << label << ": report is not complete and consistent";
   if (report.status != "completed") {
-    std::cerr << " (status: " << report.status << ")";
+    out << " (status: " << report.status << ")";
   }
-  std::cerr << '\n';
+  out << '\n';
   for (const auto& check : report.completeness.checks) {
-    std::cerr << "  failed check: " << check << '\n';
+    out << "  failed check: " << check << '\n';
   }
   for (const auto& check : model_checks) {
-    std::cerr << "  failed check: " << check << '\n';
+    out << "  failed check: " << check << '\n';
   }
   if (report.completeness.checks.empty() && model_checks.empty()) {
-    std::cerr << "  completeness flags: all_offers_resolved="
-              << (report.completeness.all_offers_resolved ? "true" : "false")
-              << " stats_queue_overflow="
-              << (report.completeness.stats_queue_overflow ? "true" : "false")
-              << " percentiles_valid="
-              << (report.completeness.percentiles_valid ? "true" : "false") << '\n';
+    out << "  completeness flags: all_offers_resolved="
+        << (report.completeness.all_offers_resolved ? "true" : "false")
+        << " stats_queue_overflow="
+        << (report.completeness.stats_queue_overflow ? "true" : "false")
+        << " percentiles_valid=" << (report.latency.percentiles_valid ? "true" : "false")
+        << '\n';
+  }
+  emit_wrapped(std::cerr, out.str());
+}
+
+// Runs a blocking runtime call on a worker thread while the orchestrator polls the process-wide
+// signal flag and owns the RunControl. On SIGINT/SIGTERM the handler only sets a flag; this
+// loop requests stop, wakes all waits, records kSignal (first cause wins), and exits 130/143.
+template <typename Fn>
+auto run_cancellable(RunControl& control, Fn&& call, int* seen_signal)
+    -> std::decay_t<decltype(call(control.stop_flag()))> {
+  using Result = std::decay_t<decltype(call(control.stop_flag()))>;
+  Result result{};
+  bool have_result = false;
+  std::exception_ptr failure;
+  std::atomic<bool> done{false};
+  std::thread worker([&] {
+    try {
+      result = call(control.stop_flag());
+      have_result = true;
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    done.store(true, std::memory_order_release);
+  });
+
+  int detected = 0;
+  while (!done.load(std::memory_order_acquire)) {
+    const int sig = pending_signal();
+    if (sig != 0) {
+      detected = sig;
+      control.set_terminal_cause(TerminalCause::kSignal, "signal " + signal_name(sig));
+      control.request_stop();
+      control.wake_all();
+      break;
+    }
+    control.wait_for(std::chrono::milliseconds(5));
+  }
+  worker.join();
+  *seen_signal = detected;
+  if (failure) {
+    std::rethrow_exception(failure);
+  }
+  if (!have_result) {
+    throw std::runtime_error("runtime call produced no result");
+  }
+  return result;
+}
+
+void settle_sender_cause(RunControl& control, const SenderRun& run) {
+  if (control.terminal_cause() != TerminalCause::kNone) {
+    return;
+  }
+  if (run.runtime_error) {
+    control.set_terminal_cause(TerminalCause::kRuntimeError, run.error);
+  } else if (run.interrupted) {
+    control.set_terminal_cause(TerminalCause::kCancelled, run.error);
+  } else if (run.ok) {
+    control.set_terminal_cause(TerminalCause::kCompleted);
+  } else {
+    control.set_terminal_cause(TerminalCause::kRuntimeError, run.error);
+  }
+}
+
+void settle_receiver_cause(RunControl& control, const ReceiverRun& run) {
+  if (control.terminal_cause() != TerminalCause::kNone) {
+    return;
+  }
+  if (run.runtime_error) {
+    control.set_terminal_cause(TerminalCause::kRuntimeError, run.error);
+  } else if (run.interrupted) {
+    control.set_terminal_cause(TerminalCause::kCancelled, run.error);
+  } else if (run.ok) {
+    control.set_terminal_cause(TerminalCause::kCompleted);
+  } else {
+    control.set_terminal_cause(TerminalCause::kRuntimeError, run.error);
+  }
+}
+
+void settle_benchmark_cause(RunControl& control, const BenchmarkRun& run) {
+  if (control.terminal_cause() != TerminalCause::kNone) {
+    return;
+  }
+  if (run.runtime_error) {
+    control.set_terminal_cause(TerminalCause::kRuntimeError, run.error);
+  } else if (run.report.status == "aborted") {
+    control.set_terminal_cause(TerminalCause::kCancelled);
+  } else {
+    control.set_terminal_cause(TerminalCause::kCompleted);
   }
 }
 
@@ -531,14 +653,17 @@ int run_sender_command(int argc, char** argv) {
     return usage_error(error);
   }
 
-  SignalWatcher watcher;
-  const SenderRun run = run_sender(config, watcher.cancel_flag());
-  watcher.stop();
-  const int sig = watcher.signal();
+  RunControl control;
+  int sig = 0;
+  const SenderRun run = run_cancellable(
+      control,
+      [&](const std::atomic<bool>* cancel) { return run_sender(config, cancel); }, &sig);
+  settle_sender_cause(control, run);
 
   if (run.runtime_error) {
-    std::cerr << "jitterlab sender: "
-              << (run.error.empty() ? std::string("runtime error") : run.error) << '\n';
+    emit_wrapped(std::cerr,
+                 "jitterlab sender: " +
+                     (run.error.empty() ? std::string("runtime error") : run.error));
   } else {
     print_sender_summary(run.summary);
   }
@@ -550,7 +675,7 @@ int run_sender_command(int argc, char** argv) {
   }
   if (!run.ok) {
     if (!run.error.empty()) {
-      std::cerr << "jitterlab sender: " << run.error << '\n';
+      emit_wrapped(std::cerr, "jitterlab sender: " + run.error);
     }
     return kExitRuntime;
   }
@@ -600,16 +725,33 @@ int run_receiver_command(int argc, char** argv) {
     config.rate_pps = static_cast<std::uint32_t>(*rate_pps);
   }
 
-  SignalWatcher watcher;
-  const ReceiverRun run = run_receiver(config, watcher.cancel_flag());
-  watcher.stop();
-  const int sig = watcher.signal();
+  RunControl control;
+  int sig = 0;
+  const ReceiverRun run = run_cancellable(
+      control,
+      [&](const std::atomic<bool>* cancel) { return run_receiver(config, cancel); }, &sig);
+  settle_receiver_cause(control, run);
+
+  std::string stop_reason;
+  if (sig != 0) {
+    stop_reason = "signal " + signal_name(sig);
+  } else if (run.runtime_error) {
+    stop_reason = "runtime error";
+  } else if (run.interrupted) {
+    stop_reason = "stopped";
+  } else if (run.ok) {
+    stop_reason = "completed";
+  } else {
+    stop_reason = "incomplete";
+  }
 
   if (run.runtime_error) {
-    std::cerr << "jitterlab receiver: "
-              << (run.error.empty() ? std::string("runtime error") : run.error) << '\n';
+    emit_wrapped(std::cerr,
+                 "jitterlab receiver: " +
+                     (run.error.empty() ? std::string("runtime error") : run.error));
   } else {
-    print_receiver_summary(run.summary);
+    print_receiver_summary(run.summary, config.duration_s ? &*config.duration_s : nullptr,
+                           stop_reason);
   }
   if (sig != 0) {
     return signal_exit_code(sig);
@@ -619,13 +761,14 @@ int run_receiver_command(int argc, char** argv) {
   }
   if (!run.ok) {
     if (!run.error.empty()) {
-      std::cerr << "jitterlab receiver: " << run.error << '\n';
+      emit_wrapped(std::cerr, "jitterlab receiver: " + run.error);
     }
     return kExitRuntime;
   }
   if (!run.summary.percentiles_valid) {
-    std::cerr << "jitterlab receiver: latency sample cap exceeded; percentiles invalid and "
-                 "measurement incomplete\n";
+    emit_wrapped(std::cerr,
+                 "jitterlab receiver: latency sample cap exceeded; percentiles invalid and "
+                 "measurement incomplete");
     return kExitIntegrity;
   }
   return kExitOk;
@@ -696,18 +839,27 @@ int run_benchmark_command(int argc, char** argv) {
     }
   }
 
-  SignalWatcher watcher;
-  const BenchmarkRun run = run_benchmark(config, watcher.cancel_flag());
-  watcher.stop();
-  const int sig = watcher.signal();
+  RunControl control;
+  int sig = 0;
+  const BenchmarkRun run = run_cancellable(
+      control,
+      [&](const std::atomic<bool>* cancel) { return run_benchmark(config, cancel, &control); },
+      &sig);
+  settle_benchmark_cause(control, run);
 
   print_rendered(render_report_table(run.report));
+  std::string runtime_error = run.error;
+  if (runtime_error.empty() && control.errors().has_error()) {
+    runtime_error = control.errors().describe();
+  }
   if (run.runtime_error) {
-    std::cerr << "jitterlab benchmark: "
-              << (run.error.empty() ? std::string("runtime error") : run.error) << '\n';
+    emit_wrapped(std::cerr,
+                 "jitterlab benchmark: " +
+                     (runtime_error.empty() ? std::string("runtime error") : runtime_error));
   }
 
-  // The canonical JSON report is always attempted, even for aborted/incomplete/error runs.
+  // The canonical JSON report is always attempted for finalized runs, even for
+  // aborted/incomplete/error runs, so the status is never hidden.
   std::string json_error;
   bool json_written = false;
   try {
@@ -719,8 +871,8 @@ int run_benchmark_command(int argc, char** argv) {
   }
   bool json_write_failed = false;
   if (!json_written) {
-    std::cerr << "jitterlab benchmark: failed to write JSON report '" << json_out
-              << "': " << json_error << '\n';
+    emit_wrapped(std::cerr, "jitterlab benchmark: failed to write JSON report '" + json_out +
+                                "': " + json_error);
     json_write_failed = true;
   }
 
@@ -738,12 +890,12 @@ int run_benchmark_command(int argc, char** argv) {
     print_report_failures("benchmark", run.report);
     return kExitIntegrity;
   }
-  // CSV is written only for a completed report whose exit status would be 0.
+  // CSV is written only for a completed, consistent report whose exit status is 0.
   if (has_csv_out) {
     std::string csv_error;
     if (!write_text_file_atomic(csv_out, render_report_csv(run.report), &csv_error)) {
-      std::cerr << "jitterlab benchmark: failed to write CSV report '" << csv_out
-                << "': " << csv_error << '\n';
+      emit_wrapped(std::cerr, "jitterlab benchmark: failed to write CSV report '" + csv_out +
+                                  "': " + csv_error);
       return kExitRuntime;
     }
   }
@@ -752,11 +904,11 @@ int run_benchmark_command(int argc, char** argv) {
 
 int report_load_error_exit(const ReportLoadResult& result, const std::string& path) {
   if (result.error_kind == ReportErrorKind::kIo) {
-    std::cerr << "jitterlab report: cannot read report '" << path << "': " << result.error
-              << '\n';
+    emit_wrapped(std::cerr, "jitterlab report: cannot read report '" + path + "': " +
+                                result.error);
     return kExitRuntime;
   }
-  std::cerr << "jitterlab report: invalid report '" << path << "': " << result.error << '\n';
+  emit_wrapped(std::cerr, "jitterlab report: invalid report '" + path + "': " + result.error);
   return kExitIntegrity;
 }
 
@@ -806,11 +958,20 @@ int run_report_command(int argc, char** argv) {
     return report_load_error_exit(baseline, compare_path);
   }
 
+  const bool table_format = format == "table";
   if (has_compare) {
     const bool candidate_valid = report_is_complete_and_consistent(candidate.report);
     const bool baseline_valid = report_is_complete_and_consistent(baseline.report);
     if (!candidate_valid || !baseline_valid) {
-      // Failed-check diagnostics go to stderr only; stdout stays empty on exit 3.
+      // Table reports render an explicit warning block; JSON/CSV emit no stdout on exit 3.
+      if (table_format) {
+        if (!candidate_valid) {
+          print_rendered(render_report_table(candidate.report));
+        }
+        if (!baseline_valid) {
+          print_rendered(render_report_table(baseline.report));
+        }
+      }
       if (!candidate_valid) {
         print_report_failures("report", candidate.report);
       }
@@ -819,9 +980,11 @@ int run_report_command(int argc, char** argv) {
       }
       return kExitIntegrity;
     }
+    // --compare is the baseline; --input is the candidate (README/CLI synthesis direction).
     const ComparisonResult comparison = compare_reports(baseline.report, candidate.report);
     if (!comparison.compatible) {
-      std::cerr << "jitterlab report: reports are not comparable: " << comparison.error << '\n';
+      emit_wrapped(std::cerr,
+                   "jitterlab report: reports are not comparable: " + comparison.error);
       return kExitUsage;
     }
     if (format == "json") {
@@ -833,6 +996,9 @@ int run_report_command(int argc, char** argv) {
   }
 
   if (!report_is_complete_and_consistent(candidate.report)) {
+    if (table_format) {
+      print_rendered(render_report_table(candidate.report));
+    }
     print_report_failures("report", candidate.report);
     return kExitIntegrity;
   }
@@ -849,10 +1015,10 @@ int run_report_command(int argc, char** argv) {
 std::string sender_help_section() {
   return
       "sender options:\n"
-      "  --host ADDR          Loopback IPv4 destination, 127.0.0.0/8 (default 127.0.0.1)\n"
+      "  --host ADDR          Loopback IPv4 destination (default 127.0.0.1)\n"
       "  --port P             Destination UDP port, 1-65535 (required)\n"
       "  --rate N             Send rate, 1-100000 pps (required)\n"
-      "  --duration S         Finite run length, 1-600 s (default: run until SIGINT/SIGTERM)\n"
+      "  --duration S         Finite length 1-600 s (default: until SIGINT/SIGTERM)\n"
       "  --payload B          Payload bytes, 0-1428 (default 256)\n"
       "  --loss PCT           Independent loss probability, 0-100 (default 0)\n"
       "  --burst-loss PCT     Burst trigger probability, 0-100 (default 0)\n"
@@ -861,32 +1027,29 @@ std::string sender_help_section() {
       "  --jitter MS          One-sided jitter range, 0-60000 ms (default 0)\n"
       "  --reorder PCT        Reorder pair probability, 0-100 (default 0)\n"
       "  --seed U64           Impairment plan seed (default 1)\n"
-      "  --session-id U64     Session ID, nonzero (default: random nonzero ID, printed)\n"
-      "  Constraint: rate * duration <= 10000000 offered packets when --duration is given.\n"
-      "  Prints the session ID and sender summary (offered, planned drops, sent_ok,\n"
-      "  send_errors, late sends, lateness); never claims delivery or wire loss.\n";
+      "  --session-id U64     Session ID, nonzero (default: random nonzero ID)\n"
+      "  Constraint: rate * duration <= 10000000 offered packets when finite.\n"
+      "  Prints the session ID and sender summary; never claims delivery or loss.\n";
 }
 
 std::string receiver_help_section() {
   return
       "receiver options:\n"
       "  --port P             Local UDP port to bind, 1-65535 (required)\n"
-      "  --bind ADDR          Loopback IPv4 bind address, 127.0.0.0/8 (default 127.0.0.1)\n"
-      "  --duration S         Measurement window, 1-600 s (default: until SIGINT/SIGTERM);\n"
-      "                       the timer starts at the first accepted valid packet\n"
-      "  --playout-delay MS   0 = raw topology (default), 1-60000 = buffered playout\n"
-      "  --rate N             Nominal packet rate, 1-100000 pps; required when\n"
-      "                       --playout-delay > 0\n"
-      "  --buffer-capacity C  Jitter buffer capacity, 1-1048576 packets (default 4096)\n"
-      "  --session-id U64     Filter to one session, nonzero (default: latch first valid)\n"
-      "  With --playout-delay 0, --rate and --buffer-capacity are accepted but inert.\n"
-      "  Prints observational counters and latency/jitter/buffer stats only; it does not\n"
-      "  print a delivery ratio or claim loss from sequence gaps.\n";
+      "  --bind ADDR          Loopback IPv4 bind address (default 127.0.0.1)\n"
+      "  --duration S         Window 1-600 s (default: until SIGINT/SIGTERM); timer\n"
+      "                       starts at first accepted valid packet\n"
+      "  --playout-delay MS   0 = raw (default), 1-60000 = buffered playout\n"
+      "  --rate N             Nominal rate 1-100000 pps; required if delay > 0\n"
+      "  --buffer-capacity C  Jitter buffer capacity, 1-1048576 (default 4096)\n"
+      "  --session-id U64     Filter to one session, nonzero (default: latch first)\n"
+      "  With --playout-delay 0, --rate and --buffer-capacity are accepted, inert.\n"
+      "  Prints observational counters and latency/jitter/buffer stats only.\n";
 }
 
 std::string benchmark_help_section() {
   return
-      "benchmark options (one in-process sender + receiver over real loopback UDP):\n"
+      "benchmark options (in-process sender + receiver over real loopback UDP):\n"
       "  --loss PCT           Independent loss probability, 0-100 (default 0)\n"
       "  --burst-loss PCT     Burst trigger probability, 0-100 (default 0)\n"
       "  --burst-length L     Burst length, 1-1000 (default 4)\n"
@@ -894,28 +1057,26 @@ std::string benchmark_help_section() {
       "  --jitter MS          One-sided jitter range, 0-60000 ms (default 0)\n"
       "  --reorder PCT        Reorder pair probability, 0-100 (default 0)\n"
       "  --rate N             Send rate, 1-100000 pps (default 1000)\n"
-      "  --duration S         Offer window, 1-600 s (default 10); rate * duration <= 10000000\n"
+      "  --duration S         Offer window 1-600 s (default 10)\n"
       "  --payload B          Payload bytes, 0-1428 (default 256)\n"
       "  --seed U64           Impairment plan seed (default 1)\n"
-      "  --playout-delay MS   0 = raw topology (default), 1-60000 = buffered playout\n"
-      "  --buffer-capacity C  Jitter buffer capacity, 1-1048576 packets (default 4096)\n"
-      "  --json-out FILE      Canonical JSON report path (default results.json); written\n"
-      "                       atomically for completed, incomplete, and aborted runs\n"
-      "  --csv-out FILE       Optional flat CSV export; written only for a completed,\n"
-      "                       consistent report (exit 0); must not be empty or match --json-out\n"
-      "  Prints a summary table to stdout and always attempts the JSON report.\n";
+      "  --playout-delay MS   0 = raw (default), 1-60000 = buffered playout\n"
+      "  --buffer-capacity C  Jitter buffer capacity, 1-1048576 (default 4096)\n"
+      "  --json-out FILE      JSON report path (default results.json, CWD-relative)\n"
+      "  --csv-out FILE       Optional CSV; written only on completed clean run\n"
+      "  Prints a summary table to stdout; writes JSON for finalized runs.\n";
 }
 
 std::string report_help_section() {
   return
       "report options:\n"
-      "  --input FILE         Canonical JitterLab JSON report (required); CSV is not accepted\n"
-      "  --compare FILE       Baseline JSON report to compare against --input (candidate)\n"
-      "  --format FMT         table (default), json, or csv; --format csv with --compare is\n"
+      "  --input FILE         Canonical JitterLab JSON report (required)\n"
+      "  --compare FILE       Baseline JSON report compared with --input candidate\n"
+      "  --format FMT         table (default), json, or csv; csv + --compare is\n"
       "                       a usage error (exit 1)\n"
-      "  Only complete, consistent reports render normally (exit 0). Incompatible scenarios\n"
-      "  exit 1 without a comparison table; unreadable files exit 2; invalid or inconsistent\n"
-      "  reports exit 3 and show failed checks on stderr (stdout stays empty).\n";
+      "  Exit precedence: usage 1, read I/O 2, schema/check failure 3,\n"
+      "  incompatibility 1, success 0. On failure JSON/CSV emit no stdout; table\n"
+      "  shows a warning block for incomplete reports.\n";
 }
 
 std::string command_help_text(const std::string& command) {
@@ -934,18 +1095,18 @@ std::string command_help_text(const std::string& command) {
 
 int run_cli_impl(int argc, char** argv) {
   if (argc < 2) {
-    std::cerr << "jitterlab: missing command\n\n" << cli_help_text();
+    emit_wrapped(std::cerr, "jitterlab: missing command\n\n" + cli_help_text());
     return kExitUsage;
   }
   const std::string command = argv[1];
-  if (command == "--help" || command == "-h" || command == "help") {
+  if (command == "--help") {
     if (argc > 2) {
       return usage_error("unexpected argument: " + std::string(argv[2]));
     }
     std::cout << cli_help_text();
     return kExitOk;
   }
-  if (command == "--version" || command == "-V") {
+  if (command == "--version") {
     if (argc > 2) {
       return usage_error("unexpected argument: " + std::string(argv[2]));
     }
@@ -954,15 +1115,12 @@ int run_cli_impl(int argc, char** argv) {
   }
   const bool known_command =
       command == "sender" || command == "receiver" || command == "benchmark" || command == "report";
-  if (known_command && argc > 2) {
-    const std::string first_arg = argv[2];
-    if (first_arg == "--help" || first_arg == "-h") {
-      if (argc > 3) {
-        return usage_error("unexpected argument: " + std::string(argv[3]));
-      }
-      std::cout << command_help_text(command);
-      return kExitOk;
+  if (known_command && argc > 2 && std::string(argv[2]) == "--help") {
+    if (argc > 3) {
+      return usage_error("unexpected argument: " + std::string(argv[3]));
     }
+    std::cout << command_help_text(command);
+    return kExitOk;
   }
   if (command == "sender") {
     return run_sender_command(argc, argv);
@@ -976,7 +1134,7 @@ int run_cli_impl(int argc, char** argv) {
   if (command == "report") {
     return run_report_command(argc, argv);
   }
-  std::cerr << "jitterlab: unknown command: " << command << "\n\n" << cli_help_text();
+  emit_wrapped(std::cerr, "jitterlab: unknown command: " + command + "\n\n" + cli_help_text());
   return kExitUsage;
 }
 
@@ -984,47 +1142,52 @@ int run_cli_impl(int argc, char** argv) {
 
 std::string cli_help_text() {
   return
-      "JitterLab v1 - real IPv4 loopback UDP packet transport, impairment and jitter buffer\n"
+      "JitterLab v1 - real IPv4 loopback UDP transport, impairment and jitter buffer\n"
       "\n"
       "Usage:\n"
-      "  jitterlab sender    [options]\n"
-      "  jitterlab receiver  [options]\n"
+      "  jitterlab sender    --port P --rate N [options]\n"
+      "  jitterlab receiver  --port P [options]\n"
       "  jitterlab benchmark [options]\n"
       "  jitterlab report    --input FILE [--compare FILE] [--format table|json|csv]\n"
-      "  jitterlab --help | -h | help\n"
-      "  jitterlab --version | -V\n"
-      "  jitterlab <command> --help | -h\n"
+      "  jitterlab --help\n"
+      "  jitterlab --version\n"
+      "  jitterlab <command> --help\n"
       "\n"
-      "Default host/bind is loopback 127.0.0.1 (IPv4 only in v1; only 127.0.0.0/8 addresses\n"
-      "are accepted for --host/--bind).\n"
-      "Units: probabilities are percent 0.00-100.00 (at most 2 decimals, reported as basis\n"
-      "points); times (--delay, --jitter, --playout-delay) are milliseconds; --rate is\n"
-      "packets/second; --payload is bytes 0-1428 excluding the 24-byte header; --duration is\n"
-      "seconds; --seed and --session-id are unsigned 64-bit decimal. JSON reports use integer\n"
-      "nanoseconds and basis points. All numbers must be unsigned decimal without signs,\n"
-      "spaces, exponents, or trailing junk.\n"
+      "Options use `--name value` only; short flags, `help`, duplicate flags,\n"
+      "unknown flags, missing values and positional arguments are usage errors.\n"
+      "Default host/bind is 127.0.0.1; only 127.0.0.0/8 IPv4 literals are accepted.\n"
+      "Units: probabilities are percent 0.00-100.00 (at most 2 decimals, stored as\n"
+      "basis points); --delay, --jitter, --playout-delay are milliseconds; --rate\n"
+      "is packets/second; --payload is bytes 0-1428 excluding the 24-byte header;\n"
+      "--duration is seconds; --seed and --session-id are unsigned 64-bit decimal.\n"
+      "Numbers are unsigned decimal without signs, spaces, exponents or trailing junk.\n"
       "\n" +
       sender_help_section() + "\n" + receiver_help_section() + "\n" + benchmark_help_section() +
       "\n" + report_help_section() +
       "\n"
       "Exit codes:\n"
-      "  0    success: benchmark completed with clean checks, report rendered, or finite\n"
-      "       standalone run completed (configured 100% loss may still exit 0 if checks pass)\n"
+      "  0    success: benchmark completed cleanly, report rendered, or finite\n"
+      "       standalone run completed (100% loss may still exit 0 if checks pass)\n"
       "  1    usage/config error: unknown/duplicate flag, bad value/range/precision,\n"
       "       conflicting modes, incompatible comparison, --compare with CSV\n"
-      "  2    runtime I/O or system failure: socket/thread failure, unreadable input file,\n"
-      "       output write failure\n"
-      "  3    incomplete measurement or report integrity failure: failed accounting checks,\n"
+      "  2    runtime I/O or system failure: socket/thread failure, unreadable input\n"
+      "       file, output write failure\n"
+      "  3    incomplete measurement or report integrity failure: failed checks,\n"
       "       invalid report schema/status\n"
       "  130  interrupted by SIGINT after orderly cancellation\n"
       "  143  interrupted by SIGTERM after orderly cancellation\n";
 }
 
 int run_cli(int argc, char** argv) {
+  std::string signal_error;
+  if (!install_signal_handlers(&signal_error)) {
+    emit_wrapped(std::cerr, "jitterlab: failed to install signal handlers: " + signal_error);
+    return kExitRuntime;
+  }
   try {
     return run_cli_impl(argc, argv);
   } catch (const std::exception& e) {
-    std::cerr << "jitterlab: internal error: " << e.what() << '\n';
+    emit_wrapped(std::cerr, "jitterlab: internal error: " + std::string(e.what()));
     return kExitRuntime;
   }
 }

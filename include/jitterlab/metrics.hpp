@@ -64,11 +64,20 @@ ThroughputSummary compute_throughput(std::uint64_t sent_ok, std::uint64_t delive
 std::optional<double> mean_occupancy(std::uint64_t occupancy_integral_packet_ns,
                                      std::uint64_t active_duration_ns);
 
+// Formats the exact nonnegative rational numerator/denominator with exactly 6 decimal
+// places, rounding half away from zero. Throws std::invalid_argument when denominator == 0.
+std::string format_rational_fixed_6(std::uint64_t numerator, std::uint64_t denominator);
+
+// Rounds the exact nonnegative rational to 6 decimal places (half away from zero) and returns
+// the double nearest that 6-decimal result. Throws when denominator == 0.
+double round_rational_to_6_decimals(std::uint64_t numerator, std::uint64_t denominator);
+
 double round_to_6_decimals(double value);
 
-// Formats a finite value with exactly 6 decimal places using deterministic
-// round-half-away-from-zero at the 6th decimal. Negative zero is normalized; non-finite
-// values defensively return "0.000000" (callers reject them earlier).
+// Formats a finite value with exactly 6 decimal places by treating the double's exact binary
+// rational value with deterministic round-half-away-from-zero at the 6th decimal. Negative
+// zero is normalized; non-finite values defensively return "0.000000" (callers reject them
+// earlier).
 std::string format_fixed_6(double value);
 
 struct AccountingInputs {
@@ -86,7 +95,6 @@ struct AccountingInputs {
   std::uint64_t invalid_flags = 0;
   std::uint64_t invalid_oversized = 0;
   std::uint64_t invalid_payload_size = 0;
-  std::uint64_t invalid_session = 0;
   std::uint64_t foreign_session = 0;
   std::uint64_t valid_datagrams = 0;
   std::uint64_t unique_arrivals = 0;

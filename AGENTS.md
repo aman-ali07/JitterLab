@@ -43,13 +43,25 @@ If a required change contradicts the PRD, stop and report it. If it clarifies an
 
 ## 4. Current project state
 
-- The repository contains the full C++17 implementation under `include/jitterlab/` and `src/`,
+- The repository contains the C++17 implementation under `include/jitterlab/` and `src/`,
   GoogleTest suites under `tests/`, CMake + sanitizer helpers, `benchmarks/` scripts, and the
   documentation pack under `docs/`.
-- Milestones M0–M6 are tracked with observed evidence in `docs/PROGRESS.md`; consult it for the
-  current gate status, generated benchmark artifacts, and any remaining manual items.
-- New work should follow the remaining unchecked tasks in `docs/ROADMAP.md` and record evidence
-  in `docs/PROGRESS.md` (or its handoff if running as a parallel lane).
+- The approved v1 synthesis has been applied across report schema, protocol, runtime, CLI,
+  metrics, build verification, and docs. Canonical report schema v1 has exactly four required
+  added fields (`traffic.planned_reorder_eligible_pairs`, `traffic.planned_reorder_pairs`,
+  `delivery.delivered_out_of_order`, `delivery.ordered_delivery_ratio`); it has no top-level
+  `environment` block, no `receiver.invalid_session`, and no `completeness.percentiles_valid`
+  (`latency.percentiles_valid` is the single authority). CSV delivery column is
+  `delivery_buffer_overflow_dropped`; compare emits 30 deltas. See `METRICS_AND_REPORTS.md`,
+  `PROTOCOL.md`, `CLI.md`, `ARCHITECTURE.md`, and `TESTING.md` for the binding spec.
+- Milestones M0–M6, including post-synthesis gates (M0-T6 header/schema freeze and
+  Debug/ASan-UBSan/TSan presets, M1-T5 conformance, M4-T4/M4-T5 runtime semantics and
+  `Loopback.InducedReorderObserved`, M6-T7 soak, M6-T8 deliverable evidence), are complete
+  with observed evidence recorded in `docs/PROGRESS.md`. Verified benchmark evidence is under
+  `benchmarks/results/v1/`; performance/demo/non-goal evidence is in `docs/PERFORMANCE.md`,
+  `docs/DEMO.md`, and `docs/NON_GOALS.md`.
+- New work should follow `docs/ROADMAP.md` and record evidence in `docs/PROGRESS.md` (or its
+  handoff if running as a parallel lane).
 
 ## 5. Orchestration workflow
 
@@ -76,7 +88,7 @@ For multi-agent work, the orchestrator follows `docs/ORCHESTRATION.md` for lanes
 | **CLI/report agent** | `report*`, `cli.*`, `main.cpp`, CLI/report tests | Yes |
 | **Verifier** | test plan, sanitizer scripts, review report, evidence audit; does not rewrite production code during review | Yes |
 
-Shared files — `CMakeLists.txt`, `include/jitterlab/clock.hpp`, public header signatures, report schema — are frozen by the orchestrator before parallel lanes depend on them. Only the orchestrator (or a single named owner) changes a frozen interface.
+Shared files — `CMakeLists.txt`, `include/jitterlab/clock.hpp`, public header signatures, the canonical report schema v1, and `CMakePresets.json` — are frozen by the orchestrator before parallel lanes depend on them. Only the orchestrator (or a single named owner) changes a frozen interface. The report schema v1 freeze is M0-T6 and must precede M1 lane work.
 
 ## 7. Engineering guardrails
 
@@ -85,8 +97,11 @@ The Karpathy guidelines are vendored locally at `.opencode/skills/karpathy-guide
 - **Think before coding.** State assumptions; if a task is ambiguous after reading the docs, ask the orchestrator/user.
 - **Simplicity first.** No abstraction until it has at least two or three real call sites. No plugin systems, generic worker pools, or virtual transport wrappers.
 - **Single writer per mutable state.** Threads own their state; shared data crosses bounded queues or immutable snapshots.
-- **No lock-free queues** unless profiling justifies them. Mutex + condition variable is the default.
-- **Validate at the boundary.** CLI arguments, wire packets, JSON input, and config are validated once at their edges. Never swallow errors.
+- **RunControl ownership.** The orchestrator owns `RunControl` and sockets. A signal handler only writes a lock-free signal flag (a second signal calls `_exit(128 + sig)`; `SIGPIPE` is ignored). Workers read only the immutable stop flag. Waits are bounded `<= 5 ms` and woken with `wake_all()`; derived deadlines are sender `max_due + 5 s`, receiver `500 ms` post-sender grace, and jitter `last_deadline + 5 s`; the first terminal cause wins.
+- **No lock-free queues** unless profiling justifies them. Mutex + condition variable is the default; the signal flag is the only lock-free coordination primitive.
+- **Validate at the boundary.** CLI arguments, wire packets, JSON input, and config are validated once at their edges. Never swallow errors. Keep the bounded strict JSON parser separate from accounting validation (parser/validator split).
+- **Strict CLI surface.** Long options only; short aliases and a `help` subcommand are rejected. `--help`, `COMMAND --help`, and `--version` are the only help/version forms; duplicate options are rejected; `--session-id 0` is a usage error and `--session-id` is unavailable on `benchmark`.
+- **Canonical report v1.** No top-level `environment` block, no `receiver.invalid_session`, no `completeness.percentiles_valid`; `latency.percentiles_valid` is the single authority. CSV delivery column is `delivery_buffer_overflow_dropped`; comparison JSON has 30 delta keys and no failure JSON object.
 - **No blocking waits without a stop/deadline predicate.** No detached threads. No closing another thread's socket.
 - **No library-dependent randomness or unstated float rounding.** Use the keyed integer RNG in `docs/IMPAIRMENT.md`; define rounding explicitly.
 - **No new dependency without pinning and justification** (GoogleTest is the only planned test dependency). Never download into `/home`.
@@ -95,7 +110,9 @@ The Karpathy guidelines are vendored locally at `.opencode/skills/karpathy-guide
 
 ## 8. Verification commands
 
-Build and test in `/tmp`, never under `/home`:
+Build and test in `/tmp`, never under `/home`. The M0 gate requires configure + build + run in Debug, ASan/UBSan, and TSan. `CMakePresets.json` must define the `debug`, `asan-ubsan`, and `tsan` presets (GCC sanitizer builds, `-fno-sanitize-recover=all`, `-Werror` for project targets, `enable_testing()`, `gtest_discover_tests(... PRE_TEST ...)`); use the presets when present, or the equivalent explicit commands below, and record the exact command.
+
+Debug:
 
 ```sh
 cmake -S /home/aman/projects/jitterlab -B /tmp/opencode/jitterlab-build -G Ninja -DCMAKE_BUILD_TYPE=Debug
@@ -109,15 +126,17 @@ Sanitizer builds:
 cmake -S /home/aman/projects/jitterlab -B /tmp/opencode/jitterlab-build-asan -G Ninja \
       -DCMAKE_BUILD_TYPE=Debug -DJITTERLAB_SANITIZE=address,undefined
 cmake --build /tmp/opencode/jitterlab-build-asan
-ctest --test-dir /tmp/opencode/jitterlab-build-asan --output-on-failure
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:abort_on_error=1 \
+UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+  ctest --test-dir /tmp/opencode/jitterlab-build-asan --output-on-failure
 
 cmake -S /home/aman/projects/jitterlab -B /tmp/opencode/jitterlab-build-tsan -G Ninja \
       -DCMAKE_BUILD_TYPE=Debug -DJITTERLAB_SANITIZE=thread
 cmake --build /tmp/opencode/jitterlab-build-tsan
-ctest --test-dir /tmp/opencode/jitterlab-build-tsan --output-on-failure
+setarch "$(uname -m)" -R ctest --test-dir /tmp/opencode/jitterlab-build-tsan --output-on-failure
 ```
 
-If a command cannot run because the code does not exist yet, say so explicitly. Never report planned checks as passed.
+TSan needs `setarch "$(uname -m)" -R` on this kernel/container; a plain CTest run can fail at startup with an address-space layout error. If a command cannot run because the code does not exist yet, say so explicitly. Never report planned checks as passed.
 
 ## 9. Definition of Done
 

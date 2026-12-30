@@ -4,8 +4,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include "jitterlab/report.hpp"
@@ -85,6 +88,119 @@ TEST(Runtime, ErrorPropagation) {
 
   slot.set("collector", "after clear");
   EXPECT_EQ(slot.describe(), "collector: after clear");
+}
+
+// never-seen-red
+TEST(Runtime, SignalHandlersSetPendingFlag) {
+  reset_signal_state();
+  std::string error;
+  ASSERT_TRUE(install_signal_handlers(&error)) << error;
+  EXPECT_EQ(pending_signal(), 0);
+  ASSERT_EQ(raise(SIGINT), 0);
+  EXPECT_EQ(pending_signal(), SIGINT);
+  reset_signal_state();
+  EXPECT_EQ(pending_signal(), 0);
+  ASSERT_EQ(raise(SIGTERM), 0);
+  EXPECT_EQ(pending_signal(), SIGTERM);
+  reset_signal_state();
+  EXPECT_EQ(pending_signal(), 0);
+}
+
+// never-seen-red
+TEST(Runtime, SignalPolicySigpipeIgnoredAndSecondSignalExits) {
+  // never-seen-red
+  struct sigaction previous_pipe {};
+  ASSERT_EQ(sigaction(SIGPIPE, nullptr, &previous_pipe), 0);
+  std::string error;
+  ASSERT_TRUE(install_signal_handlers(&error)) << error;
+  struct sigaction current {};
+  ASSERT_EQ(sigaction(SIGPIPE, nullptr, &current), 0);
+  EXPECT_EQ(current.sa_handler, SIG_IGN);
+
+  const pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    reset_signal_state();
+    if (!install_signal_handlers(&error)) {
+      _exit(99);
+    }
+    raise(SIGINT);
+    raise(SIGINT);  // second signal must exit immediately with 128 + SIGINT
+    _exit(98);
+  }
+  int status = 0;
+  ASSERT_EQ(waitpid(child, &status, 0), child);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 130);
+  sigaction(SIGPIPE, &previous_pipe, nullptr);
+}
+
+TEST(Runtime, RunControlFirstCauseAndStop) {
+  RunControl control;
+  EXPECT_FALSE(control.stop_requested());
+  EXPECT_FALSE(control.stop_flag()->load());
+  EXPECT_FALSE(control.wait_for(std::chrono::milliseconds(1)));
+
+  control.set_terminal_cause(TerminalCause::kRuntimeError, "boom");
+  EXPECT_EQ(control.terminal_cause(), TerminalCause::kRuntimeError);
+  EXPECT_EQ(control.terminal_detail(), "boom");
+  control.set_terminal_cause(TerminalCause::kCancelled, "later");
+  EXPECT_EQ(control.terminal_cause(), TerminalCause::kRuntimeError);
+  EXPECT_EQ(control.terminal_detail(), "boom");
+  control.set_terminal_cause(TerminalCause::kNone, "ignored");
+  EXPECT_EQ(control.terminal_cause(), TerminalCause::kRuntimeError);
+  EXPECT_EQ(control.terminal_detail(), "boom");
+
+  control.errors().set("sender", "bad");
+  EXPECT_TRUE(control.errors().has_error());
+  EXPECT_EQ(control.errors().describe(), "sender: bad");
+
+  control.request_stop();
+  EXPECT_TRUE(control.stop_requested());
+  EXPECT_TRUE(control.stop_flag()->load());
+  EXPECT_TRUE(control.wait_for(std::chrono::milliseconds(50)));
+  control.wake_all();
+}
+
+// never-seen-red
+TEST(Runtime, BenchmarkUsesProvidedRunControl) {
+  ReportConfig config = DefaultBenchmarkConfig();
+  config.rate_pps = 100;
+  config.duration_s = 1;
+  config.payload_bytes = 32;
+  RunControl control;
+  const BenchmarkRun run = run_benchmark(config, nullptr, &control);
+  EXPECT_FALSE(run.runtime_error) << run.error;
+  EXPECT_EQ(run.report.status, "completed");
+  EXPECT_EQ(control.terminal_cause(), TerminalCause::kCompleted);
+  EXPECT_EQ(control.terminal_detail(), "");
+
+  RunControl bad_control;
+  ReportConfig invalid = DefaultBenchmarkConfig();
+  invalid.rate_pps = 0;
+  const BenchmarkRun invalid_run = run_benchmark(invalid, nullptr, &bad_control);
+  EXPECT_TRUE(invalid_run.runtime_error);
+  EXPECT_EQ(invalid_run.report.status, "aborted");
+  EXPECT_EQ(bad_control.terminal_cause(), TerminalCause::kRuntimeError);
+  EXPECT_FALSE(bad_control.terminal_detail().empty());
+}
+
+// never-seen-red
+TEST(Runtime, PendingSignalCancelsBenchmark) {
+  reset_signal_state();
+  std::string error;
+  ASSERT_TRUE(install_signal_handlers(&error)) << error;
+  ASSERT_EQ(raise(SIGINT), 0);
+  ASSERT_EQ(pending_signal(), SIGINT);
+  ReportConfig config = DefaultBenchmarkConfig();
+  config.rate_pps = 50;
+  config.duration_s = 10;
+  RunControl control;
+  const BenchmarkRun run = run_benchmark(config, nullptr, &control);
+  reset_signal_state();
+  EXPECT_FALSE(run.runtime_error) << run.error;
+  EXPECT_EQ(run.report.status, "aborted");
+  EXPECT_EQ(control.terminal_cause(), TerminalCause::kSignal);
 }
 
 TEST(Runtime, StopWakesAllWaits) {
@@ -188,13 +304,18 @@ TEST(Runtime, BufferedBenchmarkReconciles) {
   ASSERT_TRUE(report.buffer.occupancy_end_packets.has_value());
   EXPECT_EQ(*report.buffer.occupancy_end_packets, 0u);
 
-  EXPECT_FALSE(report.environment.os.empty());
-  EXPECT_FALSE(report.environment.kernel.empty());
-  EXPECT_FALSE(report.environment.arch.empty());
-  EXPECT_GE(report.environment.logical_cpus, 1u);
-  EXPECT_FALSE(report.environment.compiler.empty());
-  EXPECT_FALSE(report.environment.build_type.empty());
-  EXPECT_FALSE(report.environment.sanitizers.empty());
+  // New traffic/delivery fields for buffered topology.
+  // never-seen-red
+  EXPECT_EQ(report.traffic.planned_reorder_eligible_pairs,
+            (report.traffic.offered - report.traffic.planned_loss_drops -
+             report.traffic.planned_burst_drops) /
+                2);
+  EXPECT_EQ(report.traffic.planned_reorder_pairs, 0u);
+  EXPECT_EQ(report.delivery.delivered_out_of_order, 0u);
+  if (report.delivery.delivered > 0) {
+    ASSERT_TRUE(report.delivery.ordered_delivery_ratio.has_value());
+    EXPECT_DOUBLE_EQ(*report.delivery.ordered_delivery_ratio, 1.0);
+  }
 }
 
 TEST(Runtime, BufferedHighRateNoLateDrops) {

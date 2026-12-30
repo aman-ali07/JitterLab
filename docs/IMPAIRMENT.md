@@ -1,6 +1,6 @@
 # JitterLab Impairment and Reproducibility Model (v1)
 
-Binding specification for the seeded sender-side impairment plan. Implements FR-03 and supports FR-01/FR-06; see ADR-002, ADR-004, ADR-005, ADR-006.
+Binding specification for the seeded sender-side impairment plan. Implements FR-03 and supports FR-01/FR-06; see ADR-002, ADR-004, ADR-005, ADR-006, ADR-017, ADR-018, ADR-019.
 
 ## 1. Placement and definitions
 
@@ -19,7 +19,7 @@ For every offered packet `i = 0 .. N-1` at configured `rate` (packets/second), w
 | `t_recv` | Receiver monotonic timestamp immediately after `recvfrom` |
 
 - Canonical plan data (`build_plan` / `ImpairmentPlan`) contains **only relative offsets** (`slot_offset_ns`, `due_offset_ns`) and contains no absolute `start_ns`. The runtime captures `start_ns` after the plan pre-pass and adds it when scheduling, so planning time does not shift the plan and the plan is independent of wall-clock time.
-- Sequence `i` is consumed when the packet is **offered**, before drop decisions. Simulated drops leave real sequence gaps at the receiver.
+- Sequence `i` is consumed when the packet is **offered**, before drop decisions. Simulated drops leave real sequence gaps at the receiver. The offered ordinal `i` is a 64-bit value; the 32-bit wire sequence is `i mod 2^32`. Sequences wrap modulo `2^32` only after `2^32` offers within a session; the benchmark cap of 10,000,000 offers cannot wrap, and a new session starts at sequence 0 with a new session ID.
 - Configured values, planned decisions, and observed measurements are separate report fields (see `METRICS_AND_REPORTS.md`).
 - Sender-side drops are never counted as "sent" or "lost on the wire". Wire loss is `sent_ok - unique_arrivals` at finalization (only valid for complete runs with zero stale arrivals).
 
@@ -49,9 +49,9 @@ Percentage grammar (loss, burst-loss, reorder): the raw argument must match `^[0
   `due_offset_i = slot_offset_i + delay_ns + jitter_ns`, `t_due = start_ns + due_offset_i`.
   `--delay` is the minimum induced delay; `--jitter J` adds an offset in `[0, J]`, expected `J/2`. Jitter alone can naturally change ordering.
 - **No negative delay.** `delay + jitter >= 0` always.
-- **Scheduler:** a min-heap ordered by `(t_due, offered ordinal)` (ties broken by 64-bit offered ordinal; equivalently sequence while no wrap occurs) releases packets. The scheduler never draws random numbers and never sleeps per delayed packet. If a packet is overdue when the scheduler wakes, send it immediately (no catch-up burst) and record lateness. Pending due entries and late sends are bounded by total offered count/drain horizon.
-- **Observed lateness:** at the actual send point (immediately before `sendto`, after datagram construction), capture `t_send`; define `late_ns = max(0, t_send - t_due)` and `scheduler_late_sends = count(t_send > t_due)`. Mean and max lateness cover all send attempts (including failed ones); they are `null` iff `send_attempts == 0`. Do not use signed lateness wording.
-- **Reorder pre-pass:** reordering pairs survivors over the whole finite run, so it requires the full plan pre-pass and a finite offered count `N` (benchmark, or standalone sender with finite `--duration`). A streaming standalone sender (no `--duration`) with `--reorder > 0` is rejected as a usage/config error. Plan memory is `O(N)` (roughly 480 MB at the 10M-packet cap); reports summarize it with the compact count `planned_reorder_pairs`.
+- **Scheduler:** a min-heap ordered by `(t_due, offered ordinal)` (ties broken by 64-bit offered ordinal; equivalently sequence while no wrap occurs) releases packets. `t_due` is the scheduled send deadline; the scheduler never draws random numbers and never sleeps per delayed packet. If a packet is overdue when the scheduler wakes, send it immediately (no catch-up burst) and record lateness. Pending due entries and late sends are bounded by total offered count/drain horizon; a derived sender deadline `max_due + 5 s` bounds teardown (ADR-018).
+- **Observed lateness:** at the actual send point (immediately before `sendto`, after datagram construction), capture `t_send`; define `late_ns = max(0, t_send - t_due)` and `scheduler_late_sends = count(t_send > t_due)`. Mean and max lateness cover all send attempts (including failed ones; the denominator includes failed sends and lateness clamps at 0); they are `null` iff `send_attempts == 0`. Do not use signed lateness wording.
+- **Reorder pre-pass:** reordering pairs survivors over the whole finite run, so it requires the full plan pre-pass and a finite offered count `N` (benchmark, or standalone sender with finite `--duration`). A streaming standalone sender (no `--duration`) with `--reorder > 0` is rejected as a usage/config error. Plan memory is `O(N)` (roughly 480 MB at the 10M-packet cap). The plan summary exposes `planned_loss_drops`, `planned_burst_drops`, `planned_reorder_eligible_pairs` (= `floor(surviving / 2)`), and `planned_reorder_pairs` (selected/triggered pairs).
 
 ## 4. Deterministic RNG
 
@@ -103,7 +103,7 @@ else:
 
 ## 6. Reordering
 
-After loss decisions, take the surviving packets in sequence order and pair consecutive survivors `(a, b)` starting from the first survivor. For each pair, draw `REORDER` indexed by `a.sequence`:
+After loss decisions, take the surviving packets in sequence order and pair consecutive survivors `(a, b)` starting from the first survivor. The number of eligible pairs is `planned_reorder_eligible_pairs = floor(surviving / 2)`; an unpaired final survivor when `surviving` is odd is not eligible. For each eligible pair, draw `REORDER` indexed by `a`'s 64-bit offered ordinal:
 
 - If `draw % 10000 >= reorder_bp`: leave `a.due` and `b.due` unchanged.
 - If triggered: force `b` to be released before `a` without sending `b` earlier than its own scheduled minimum:
@@ -112,7 +112,7 @@ After loss decisions, take the surviving packets in sequence order and pair cons
 - An unpaired final survivor is unchanged.
 - Ties in the min-heap break by 64-bit offered ordinal (the earlier offer first if due times are exactly equal); the forced +1 ns ensures a triggered pair is strictly inverted.
 - With `--jitter 0`, untriggered pairs keep offered order and triggered pairs always overtake because `b.due = slot_b + delay`, `a.due = slot_b + delay + 1 ns`, and the heap would otherwise prefer the earlier sequence at equal due time. With jitter > 0, natural reordering can also occur; tests of controlled reorder set jitter and burst/loss as needed.
-- `--reorder r` is a probability per eligible survivor pair, not per packet and not a guaranteed observed fraction. Selected pairs are recorded in the plan; observed out-of-order count comes from receiver arrival order.
+- `--reorder r` is a probability per eligible survivor pair, not per packet and not a guaranteed observed fraction. Selected/triggered pairs are recorded in the plan and summarized by `planned_reorder_eligible_pairs` (all `floor(surviving / 2)` adjacent survivor pairs) and `planned_reorder_pairs` (selected/triggered). Observed out-of-order and delivered-order counts come from receiver/delivery observations, not the plan.
 
 ## 7. Plan versus observation (must stay separate)
 
@@ -130,14 +130,14 @@ The receiver never reads the sender plan to classify arrivals. The plan is used 
 
 Given identical binary/build, config, seed, and model version:
 
-- **Exact (relative, not wall-clock):** the canonical plan's relative offsets (`slot_offset_ns`, `due_offset_ns`), drop/burst flags, jitter offsets, selected reorder pairs, and planned counts (including `planned_reorder_pairs`) are identical. Reproducibility compares those relative offsets, decisions, pairs, and counts, never absolute timestamps. Planned drop counts and reorder selection counts must match run-to-run.
+- **Exact (relative, not wall-clock):** the canonical plan's relative offsets (`slot_offset_ns`, `due_offset_ns`), drop/burst flags, jitter offsets, selected reorder pairs, and planned counts (`planned_loss_drops`, `planned_burst_drops`, `planned_reorder_eligible_pairs`, `planned_reorder_pairs`) are identical. Reproducibility compares those relative offsets, decisions, pairs, and counts, never absolute timestamps. Planned drop counts and eligible/selected reorder counts must match run-to-run.
 - **Not exact:** `start_ns`, OS scheduling, actual send times, socket delivery, latency, measured jitter, and observed out-of-order counts can vary because the real loopback path and scheduler are genuinely involved.
-- A benchmark report must record config, seed, protocol/model versions, topology, deterministic environment metadata, and planned counts sufficient to rerun. Do not claim identical timestamps.
+- A canonical benchmark report records config, seed, protocol/model versions, topology, and planned counts sufficient to rerun, and excludes environment/session/provenance metadata. Deterministic environment metadata and invocation provenance live in the external evidence bundle (`manifest.json`, `environment.json`, `commands.txt`; ADR-016). Do not claim identical timestamps.
 - Multiple seeds are required before making statistical claims about loss/jitter/reorder behavior; one seed demonstrates reproducibility, not distribution quality.
 
 ## 9. Drain rule
 
-Duration defines the offer window; it does not cancel in-flight delayed packets. After the last offer is resolved, the sender continues releasing due packets until the pending heap is empty (bounded by maximum due time). The receiver then gets a grace window covering max delay + jitter + reorder horizon + playout delay before finalization. A packet not arrived by finalization is `lost`; a buffer sequence whose deadline passed is `expired`. Never call unresolved in-flight packets loss mid-run.
+Duration defines the offer window; it does not cancel in-flight delayed packets. After the last offer is resolved, the sender continues releasing due packets until the pending heap is empty (bounded by maximum due time and the derived sender deadline `max_due + 5 s`). The receiver then gets a bounded post-sender grace of 500 ms before stopping, and the jitter stage stops at `last_deadline + 5 s` (ADR-018). Buffer playout deadlines are cumulative rational times `anchor_time + playout_delay + floor(k * 1e9 / rate_pps)` over the half-open initial window `[first_arrival, first_arrival + playout_delay)`; deadlines are processed before equal-time arrivals (ADR-019). A packet not arrived by finalization is `lost`; a buffer sequence whose deadline passed is `expired_missing`, which is a buffer view and is never added to `lost`. Never call unresolved in-flight packets loss mid-run. A standalone receiver stopped by signal leaves residual occupancy unflushed and invents no trailing missing sequences; completed runs require `send_errors == 0`.
 
 ## 10. Required deterministic tests
 
@@ -147,5 +147,7 @@ Duration defines the offer window; it does not cancel in-flight delayed packets.
 - `reorder 0` with `J = 0` → no plan-selected inversion.
 - Changing jitter does not change loss/burst decisions for the same seed/config; changing reorder does not change jitter/loss draws.
 - Same seed/config → identical plan and planned drop counts.
+- `planned_reorder_eligible_pairs == floor(surviving / 2)` and `planned_reorder_pairs` equals selected/triggered pair count; survivor pairing follows loss decisions.
+- Sequence wraparound: offers crossing `0xFFFFFFFF → 0` keep the same relative plan/metric behavior as unwrapped traces; wrap occurs only after `2^32` offers.
 - Probability boundary: 0% never, 100% always; values with invalid precision/ranges rejected.
 - Golden draw values for the documented `draw(seed, purpose, index)` function (computed by hand from the spec, not from a production helper).

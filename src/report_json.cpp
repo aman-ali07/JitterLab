@@ -113,6 +113,12 @@ std::string indent_subsequent_lines(const std::string& text, const std::string& 
 
 // --------------------------------- JSON parser --------------------------------
 
+constexpr std::size_t kMaxReportJsonBytes = 1024 * 1024;  // 1 MiB input
+constexpr std::size_t kMaxStringBytes = 4096;            // decoded UTF-8 bytes
+constexpr std::size_t kMaxNumberTokenBytes = 64;
+constexpr std::size_t kMaxObjectMembers = 32;
+constexpr std::size_t kMaxArrayElements = 64;
+
 struct JsonValue {
   enum class Type { kNull, kBool, kNumber, kString, kArray, kObject };
 
@@ -128,6 +134,12 @@ class JsonParser {
   explicit JsonParser(const std::string& input) : input_(input) {}
 
   bool parse(JsonValue& out, std::string& error) {
+    if (input_.size() >= 3 &&
+        static_cast<unsigned char>(input_[0]) == 0xEF &&
+        static_cast<unsigned char>(input_[1]) == 0xBB &&
+        static_cast<unsigned char>(input_[2]) == 0xBF) {
+      return fail("UTF-8 BOM is not allowed", error);
+    }
     skip_whitespace();
     if (pos_ >= input_.size()) {
       return fail("empty input", error);
@@ -175,19 +187,22 @@ class JsonParser {
   }
 
   bool parse_value(JsonValue& out, int depth, std::string& error) {
-    if (depth > kMaxDepth) {
-      return fail("nesting too deep", error);
-    }
     skip_whitespace();
     if (pos_ >= input_.size()) {
       return fail("unexpected end of input", error);
     }
     const char c = input_[pos_];
     if (c == '{') {
-      return parse_object(out, depth, error);
+      if (depth >= kMaxDepth) {
+        return fail("nesting too deep", error);
+      }
+      return parse_object(out, depth + 1, error);
     }
     if (c == '[') {
-      return parse_array(out, depth, error);
+      if (depth >= kMaxDepth) {
+        return fail("nesting too deep", error);
+      }
+      return parse_array(out, depth + 1, error);
     }
     if (c == '"') {
       out = JsonValue();
@@ -237,6 +252,9 @@ class JsonParser {
     }
     std::set<std::string> seen_keys;
     while (true) {
+      if (seen_keys.size() >= kMaxObjectMembers) {
+        return fail("too many object members (limit 32)", error);
+      }
       skip_whitespace();
       if (pos_ >= input_.size() || input_[pos_] != '"') {
         return fail("expected string key in object", error);
@@ -254,7 +272,7 @@ class JsonParser {
       }
       ++pos_;
       JsonValue value;
-      if (!parse_value(value, depth + 1, error)) {
+      if (!parse_value(value, depth, error)) {
         return false;
       }
       out.object.emplace_back(std::move(key), std::move(value));
@@ -284,8 +302,11 @@ class JsonParser {
       return true;
     }
     while (true) {
+      if (out.array.size() >= kMaxArrayElements) {
+        return fail("too many array elements (limit 64)", error);
+      }
       JsonValue value;
-      if (!parse_value(value, depth + 1, error)) {
+      if (!parse_value(value, depth, error)) {
         return false;
       }
       out.array.push_back(std::move(value));
@@ -417,8 +438,52 @@ class JsonParser {
         }
       } else if (c < 0x20) {
         return fail("unescaped control character in string", error);
-      } else {
+      } else if (c < 0x80) {
         result.push_back(static_cast<char>(c));
+      } else {
+        // Strict UTF-8: reject invalid lead bytes, truncated sequences, bad
+        // continuations, overlong encodings, surrogates, and code points > U+10FFFF.
+        int extra = 0;
+        std::uint32_t codepoint = 0;
+        std::uint32_t minimum = 0;
+        if (c >= 0xC2 && c <= 0xDF) {
+          extra = 1;
+          codepoint = c & 0x1Fu;
+          minimum = 0x80;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+          extra = 2;
+          codepoint = c & 0x0Fu;
+          minimum = 0x800;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+          extra = 3;
+          codepoint = c & 0x07u;
+          minimum = 0x10000;
+        } else {
+          return fail("invalid UTF-8 leading byte in string", error);
+        }
+        for (int i = 0; i < extra; ++i) {
+          if (pos_ >= input_.size()) {
+            return fail("truncated UTF-8 sequence in string", error);
+          }
+          const unsigned char cont = static_cast<unsigned char>(input_[pos_++]);
+          if ((cont & 0xC0u) != 0x80u) {
+            return fail("invalid UTF-8 continuation byte in string", error);
+          }
+          codepoint = (codepoint << 6) | (cont & 0x3Fu);
+        }
+        if (codepoint < minimum) {
+          return fail("overlong UTF-8 sequence in string", error);
+        }
+        if (codepoint >= 0xD800 && codepoint <= 0xDFFF) {
+          return fail("UTF-8 surrogate code point in string", error);
+        }
+        if (codepoint > 0x10FFFF) {
+          return fail("UTF-8 code point out of range in string", error);
+        }
+        append_utf8(codepoint, result);
+      }
+      if (result.size() > kMaxStringBytes) {
+        return fail("decoded string exceeds 4096 bytes", error);
       }
     }
     out = std::move(result);
@@ -465,6 +530,9 @@ class JsonParser {
       while (pos_ < input_.size() && is_digit(input_[pos_])) {
         ++pos_;
       }
+    }
+    if (pos_ - start > kMaxNumberTokenBytes) {
+      return fail("number token exceeds 64 bytes", error);
     }
     out = JsonValue();
     out.type = JsonValue::Type::kNumber;
@@ -560,27 +628,138 @@ bool convert_uint64(const JsonValue& value, const std::string& path,
   return true;
 }
 
+// Validates the JSON number lexeme as a finite nonnegative decimal whose exact decimal
+// value is a multiple of 0.000001, without relying on binary-float rounding.
+bool analyze_decimal_lexeme(const std::string& text, double& out, std::string& error) {
+  if (text.empty()) {
+    error = "expected number";
+    return false;
+  }
+  std::size_t i = 0;
+  auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+  if (text[i] == '-') {
+    error = "must not be negative";
+    return false;
+  }
+  if (i >= text.size() || !is_digit(text[i])) {
+    error = "invalid number";
+    return false;
+  }
+  std::string digits;
+  if (text[i] == '0') {
+    digits.push_back(text[i]);
+    ++i;
+    if (i < text.size() && is_digit(text[i])) {
+      error = "leading zeros are not allowed in numbers";
+      return false;
+    }
+  } else {
+    while (i < text.size() && is_digit(text[i])) {
+      digits.push_back(text[i]);
+      ++i;
+    }
+  }
+  std::size_t frac_len = 0;
+  if (i < text.size() && text[i] == '.') {
+    ++i;
+    if (i >= text.size() || !is_digit(text[i])) {
+      error = "invalid number";
+      return false;
+    }
+    while (i < text.size() && is_digit(text[i])) {
+      digits.push_back(text[i]);
+      ++i;
+      ++frac_len;
+    }
+  }
+  long long exponent = 0;
+  if (i < text.size() && (text[i] == 'e' || text[i] == 'E')) {
+    ++i;
+    int sign = 1;
+    if (i < text.size() && (text[i] == '+' || text[i] == '-')) {
+      if (text[i] == '-') {
+        sign = -1;
+      }
+      ++i;
+    }
+    if (i >= text.size() || !is_digit(text[i])) {
+      error = "invalid number";
+      return false;
+    }
+    const long long cap = 1000000000LL;
+    long long value = 0;
+    while (i < text.size() && is_digit(text[i])) {
+      if (value < cap) {
+        value = value * 10 + (text[i] - '0');
+        if (value > cap) {
+          value = cap;
+        }
+      }
+      ++i;
+    }
+    exponent = sign * value;
+  }
+  if (i != text.size()) {
+    error = "invalid number";
+    return false;
+  }
+
+  const std::size_t first_nonzero = digits.find_first_not_of('0');
+  if (first_nonzero == std::string::npos) {
+    out = 0.0;
+    return true;
+  }
+  std::size_t trailing_zeros = 0;
+  while (trailing_zeros < digits.size() &&
+         digits[digits.size() - 1 - trailing_zeros] == '0') {
+    ++trailing_zeros;
+  }
+  const long long scale = exponent - static_cast<long long>(frac_len);
+  if (scale < -6) {
+    const long long needed = -(scale + 6);
+    if (needed > static_cast<long long>(trailing_zeros)) {
+      error = "must be an exact multiple of 0.000001";
+      return false;
+    }
+  }
+
+  double value = 0.0;
+  {
+    std::istringstream stream(text);
+    stream.imbue(std::locale::classic());
+    stream >> value;
+    if (stream.fail()) {
+      error = "invalid or non-finite number";
+      return false;
+    }
+    stream >> std::ws;
+    if (!stream.eof()) {
+      error = "invalid number";
+      return false;
+    }
+  }
+  if (!std::isfinite(value)) {
+    error = "non-finite number";
+    return false;
+  }
+  out = value;
+  return true;
+}
+
 bool convert_double(const JsonValue& value, const std::string& path, double& out,
                     std::string& error) {
   if (value.type != JsonValue::Type::kNumber) {
     error = path + ": expected number";
     return false;
   }
-  std::istringstream stream(value.text);
-  stream.imbue(std::locale::classic());
   double result = 0.0;
-  stream >> result;
-  if (stream.fail()) {
-    error = path + ": invalid or non-finite number";
+  std::string decimal_error;
+  if (!analyze_decimal_lexeme(value.text, result, decimal_error)) {
+    error = path + ": " + decimal_error;
     return false;
   }
-  stream >> std::ws;
-  if (!stream.eof()) {
-    error = path + ": invalid number";
-    return false;
-  }
-  if (!std::isfinite(result)) {
-    error = path + ": non-finite number";
+  if (!std::isfinite(result) || result < 0.0) {
+    error = path + ": must be a finite non-negative number";
     return false;
   }
   out = result;
@@ -774,24 +953,6 @@ bool parse_method(const JsonValue& value, ReportMethod& out, std::string& error)
          (out = result, true);
 }
 
-bool parse_environment(const JsonValue& value, ReportEnvironment& out, std::string& error) {
-  if (!require_keys(value, "environment",
-                    {"os", "kernel", "arch", "logical_cpus", "compiler", "build_type",
-                     "sanitizers"},
-                    error)) {
-    return false;
-  }
-  ReportEnvironment result;
-  return read_string(value, "environment", "os", result.os, error) &&
-         read_string(value, "environment", "kernel", result.kernel, error) &&
-         read_string(value, "environment", "arch", result.arch, error) &&
-         read_u32(value, "environment", "logical_cpus", result.logical_cpus, error) &&
-         read_string(value, "environment", "compiler", result.compiler, error) &&
-         read_string(value, "environment", "build_type", result.build_type, error) &&
-         read_string(value, "environment", "sanitizers", result.sanitizers, error) &&
-         (out = result, true);
-}
-
 bool parse_threading(const JsonValue& value, ReportThreading& out, std::string& error) {
   if (!require_keys(value, "threading", {"topology", "thread_count"}, error)) {
     return false;
@@ -818,7 +979,8 @@ bool parse_threading(const JsonValue& value, ReportThreading& out, std::string& 
 bool parse_traffic(const JsonValue& value, ReportTraffic& out, std::string& error) {
   if (!require_keys(value, "traffic",
                     {"offered", "planned_loss_drops", "planned_burst_drops",
-                     "planned_reorder_pairs", "send_attempts", "sent_ok", "send_errors",
+                     "planned_reorder_eligible_pairs", "planned_reorder_pairs",
+                     "send_attempts", "sent_ok", "send_errors",
                      "scheduler_late_sends", "scheduler_lateness_mean_ns",
                      "scheduler_lateness_max_ns"},
                     error)) {
@@ -831,6 +993,8 @@ bool parse_traffic(const JsonValue& value, ReportTraffic& out, std::string& erro
                      result.planned_loss_drops, error) &&
          read_uint64(value, "traffic", "planned_burst_drops", max_u64,
                      result.planned_burst_drops, error) &&
+         read_uint64(value, "traffic", "planned_reorder_eligible_pairs", max_u64,
+                     result.planned_reorder_eligible_pairs, error) &&
          read_uint64(value, "traffic", "planned_reorder_pairs", max_u64,
                      result.planned_reorder_pairs, error) &&
          read_uint64(value, "traffic", "send_attempts", max_u64, result.send_attempts,
@@ -849,10 +1013,10 @@ bool parse_traffic(const JsonValue& value, ReportTraffic& out, std::string& erro
 bool parse_receiver(const JsonValue& value, ReportReceiver& out, std::string& error) {
   if (!require_keys(value, "receiver",
                     {"datagrams_total", "invalid_short", "invalid_magic", "invalid_version",
-                     "invalid_flags", "invalid_session", "invalid_oversized",
-                     "invalid_payload_size", "foreign_session", "valid_datagrams",
-                     "unique_arrivals", "duplicates", "out_of_order",
-                     "stale_outside_window", "admission_drops", "clock_violations"},
+                     "invalid_flags", "invalid_oversized", "invalid_payload_size",
+                     "foreign_session", "valid_datagrams", "unique_arrivals",
+                     "duplicates", "out_of_order", "stale_outside_window",
+                     "admission_drops", "clock_violations"},
                     error)) {
     return false;
   }
@@ -868,8 +1032,6 @@ bool parse_receiver(const JsonValue& value, ReportReceiver& out, std::string& er
                      result.invalid_version, error) &&
          read_uint64(value, "receiver", "invalid_flags", max_u64, result.invalid_flags,
                      error) &&
-         read_uint64(value, "receiver", "invalid_session", max_u64,
-                     result.invalid_session, error) &&
          read_uint64(value, "receiver", "invalid_oversized", max_u64,
                      result.invalid_oversized, error) &&
          read_uint64(value, "receiver", "invalid_payload_size", max_u64,
@@ -895,8 +1057,10 @@ bool parse_receiver(const JsonValue& value, ReportReceiver& out, std::string& er
 bool parse_delivery(const JsonValue& value, ReportDelivery& out, std::string& error) {
   if (!require_keys(value, "delivery",
                     {"delivered", "lost", "expired_missing", "late_dropped",
-                     "buffer_overflow_dropped", "admission_drops", "wire_loss_ratio",
-                     "wire_delivery_ratio", "offered_loss_ratio", "delivery_ratio"},
+                     "buffer_overflow_dropped", "admission_drops",
+                     "delivered_out_of_order", "ordered_delivery_ratio",
+                     "wire_loss_ratio", "wire_delivery_ratio", "offered_loss_ratio",
+                     "delivery_ratio"},
                     error)) {
     return false;
   }
@@ -912,6 +1076,10 @@ bool parse_delivery(const JsonValue& value, ReportDelivery& out, std::string& er
                      result.buffer_overflow_dropped, error) &&
          read_uint64(value, "delivery", "admission_drops", max_u64,
                      result.admission_drops, error) &&
+         read_uint64(value, "delivery", "delivered_out_of_order", max_u64,
+                     result.delivered_out_of_order, error) &&
+         read_opt_double(value, "delivery", "ordered_delivery_ratio",
+                         result.ordered_delivery_ratio, error) &&
          read_opt_double(value, "delivery", "wire_loss_ratio", result.wire_loss_ratio,
                          error) &&
          read_opt_double(value, "delivery", "wire_delivery_ratio",
@@ -1037,9 +1205,7 @@ bool parse_buffer(const JsonValue& value, ReportBuffer& out, std::string& error)
 bool parse_completeness(const JsonValue& value, ReportCompleteness& out,
                         std::string& error) {
   if (!require_keys(value, "completeness",
-                    {"all_offers_resolved", "stats_queue_overflow", "percentiles_valid",
-                     "checks"},
-                    error)) {
+                    {"all_offers_resolved", "stats_queue_overflow", "checks"}, error)) {
     return false;
   }
   ReportCompleteness result;
@@ -1047,8 +1213,6 @@ bool parse_completeness(const JsonValue& value, ReportCompleteness& out,
                  result.all_offers_resolved, error) ||
       !read_bool(value, "completeness", "stats_queue_overflow",
                  result.stats_queue_overflow, error) ||
-      !read_bool(value, "completeness", "percentiles_valid", result.percentiles_valid,
-                 error) ||
       !read_string_array(value, "completeness", "checks", result.checks, error)) {
     return false;
   }
@@ -1095,16 +1259,6 @@ std::string serialize_report_json(const Report& r) {
   s += "    \"model_version\": " + std::to_string(r.method.model_version) + "\n";
   s += "  },\n";
 
-  s += "  \"environment\": {\n";
-  s += "    \"os\": " + json_escape(r.environment.os) + ",\n";
-  s += "    \"kernel\": " + json_escape(r.environment.kernel) + ",\n";
-  s += "    \"arch\": " + json_escape(r.environment.arch) + ",\n";
-  s += "    \"logical_cpus\": " + std::to_string(r.environment.logical_cpus) + ",\n";
-  s += "    \"compiler\": " + json_escape(r.environment.compiler) + ",\n";
-  s += "    \"build_type\": " + json_escape(r.environment.build_type) + ",\n";
-  s += "    \"sanitizers\": " + json_escape(r.environment.sanitizers) + "\n";
-  s += "  },\n";
-
   s += "  \"threading\": {\n";
   s += "    \"topology\": " + json_escape(r.threading.topology) + ",\n";
   s += "    \"thread_count\": " + std::to_string(r.threading.thread_count) + "\n";
@@ -1116,6 +1270,8 @@ std::string serialize_report_json(const Report& r) {
        ",\n";
   s += "    \"planned_burst_drops\": " + std::to_string(r.traffic.planned_burst_drops) +
        ",\n";
+  s += "    \"planned_reorder_eligible_pairs\": " +
+       std::to_string(r.traffic.planned_reorder_eligible_pairs) + ",\n";
   s += "    \"planned_reorder_pairs\": " +
        std::to_string(r.traffic.planned_reorder_pairs) + ",\n";
   s += "    \"send_attempts\": " + std::to_string(r.traffic.send_attempts) + ",\n";
@@ -1137,7 +1293,6 @@ std::string serialize_report_json(const Report& r) {
   s += "    \"invalid_magic\": " + std::to_string(r.receiver.invalid_magic) + ",\n";
   s += "    \"invalid_version\": " + std::to_string(r.receiver.invalid_version) + ",\n";
   s += "    \"invalid_flags\": " + std::to_string(r.receiver.invalid_flags) + ",\n";
-  s += "    \"invalid_session\": " + std::to_string(r.receiver.invalid_session) + ",\n";
   s += "    \"invalid_oversized\": " + std::to_string(r.receiver.invalid_oversized) +
        ",\n";
   s += "    \"invalid_payload_size\": " + std::to_string(r.receiver.invalid_payload_size) +
@@ -1161,6 +1316,11 @@ std::string serialize_report_json(const Report& r) {
   s += "    \"buffer_overflow_dropped\": " +
        std::to_string(r.delivery.buffer_overflow_dropped) + ",\n";
   s += "    \"admission_drops\": " + std::to_string(r.delivery.admission_drops) + ",\n";
+  s += "    \"delivered_out_of_order\": " +
+       std::to_string(r.delivery.delivered_out_of_order) + ",\n";
+  s += "    \"ordered_delivery_ratio\": " +
+       json_opt_double(r.delivery.ordered_delivery_ratio, "delivery.ordered_delivery_ratio") +
+       ",\n";
   s += "    \"wire_loss_ratio\": " +
        json_opt_double(r.delivery.wire_loss_ratio, "delivery.wire_loss_ratio") + ",\n";
   s += "    \"wire_delivery_ratio\": " +
@@ -1242,8 +1402,6 @@ std::string serialize_report_json(const Report& r) {
        std::string(r.completeness.all_offers_resolved ? "true" : "false") + ",\n";
   s += "    \"stats_queue_overflow\": " +
        std::string(r.completeness.stats_queue_overflow ? "true" : "false") + ",\n";
-  s += "    \"percentiles_valid\": " +
-       std::string(r.completeness.percentiles_valid ? "true" : "false") + ",\n";
   if (r.completeness.checks.empty()) {
     s += "    \"checks\": []\n";
   } else {
@@ -1263,6 +1421,10 @@ std::string serialize_report_json(const Report& r) {
 
 ReportParseResult parse_report_json(const std::string& json) {
   ReportParseResult result;
+  if (json.size() > kMaxReportJsonBytes) {
+    result.error = "input exceeds 1 MiB limit";
+    return result;
+  }
   try {
     JsonValue root;
     std::string error;
@@ -1273,8 +1435,8 @@ ReportParseResult parse_report_json(const std::string& json) {
     }
     if (!require_keys(root, "",
                       {"schema_version", "kind", "status", "config", "method",
-                       "environment", "threading", "traffic", "receiver", "delivery",
-                       "latency", "jitter", "throughput", "buffer", "completeness"},
+                       "threading", "traffic", "receiver", "delivery", "latency",
+                       "jitter", "throughput", "buffer", "completeness"},
                       error)) {
       result.error = std::move(error);
       return result;
@@ -1315,7 +1477,6 @@ ReportParseResult parse_report_json(const std::string& json) {
 
     if (!parse_config(*find_member(root, "config"), report.config, error) ||
         !parse_method(*find_member(root, "method"), report.method, error) ||
-        !parse_environment(*find_member(root, "environment"), report.environment, error) ||
         !parse_threading(*find_member(root, "threading"), report.threading, error) ||
         !parse_traffic(*find_member(root, "traffic"), report.traffic, error) ||
         !parse_receiver(*find_member(root, "receiver"), report.receiver, error) ||
@@ -1366,11 +1527,32 @@ ReportLoadResult load_report_file(const std::string& path) {
   }
   std::string content;
   char chunk[4096];
+  bool oversized = false;
   while (file) {
-    file.read(chunk, static_cast<std::streamsize>(sizeof(chunk)));
-    content.append(chunk, static_cast<std::size_t>(file.gcount()));
+    if (content.size() > kMaxReportJsonBytes) {
+      oversized = true;
+      break;
+    }
+    const std::size_t remaining = kMaxReportJsonBytes + 1 - content.size();
+    const std::size_t want =
+        remaining < sizeof(chunk) ? remaining : sizeof(chunk);
+    file.read(chunk, static_cast<std::streamsize>(want));
+    const std::streamsize got = file.gcount();
+    if (got > 0) {
+      content.append(chunk, static_cast<std::size_t>(got));
+    }
+    if (file.eof()) {
+      break;
+    }
+    if (file.fail()) {
+      break;
+    }
+    if (want == 0) {
+      oversized = true;
+      break;
+    }
   }
-  if (!file.eof()) {
+  if (!oversized && file.fail() && !file.eof()) {
     result.error_kind = ReportErrorKind::kIo;
     result.error = "cannot read report file: " + path;
     return result;
@@ -1390,17 +1572,16 @@ ReportLoadResult load_report_file(const std::string& path) {
 // --------------------------- Comparison JSON output ---------------------------
 
 std::string serialize_comparison_json(const ComparisonResult& comparison) {
+  if (!comparison.compatible) {
+    throw std::logic_error(
+        "serialize_comparison_json requires a compatible comparison result");
+  }
   std::string s;
   s.reserve(8192);
   s += "{\n";
   s += "  \"schema_version\": 1,\n";
   s += "  \"kind\": \"jitterlab.comparison\",\n";
-  s += "  \"compatible\": " + std::string(comparison.compatible ? "true" : "false") + ",\n";
-  if (!comparison.compatible) {
-    s += "  \"error\": " + json_escape(comparison.error) + "\n";
-    s += "}\n";
-    return s;
-  }
+  s += "  \"compatible\": true,\n";
 
   const std::string baseline_json =
       strip_trailing_newline(serialize_report_json(comparison.baseline));
@@ -1411,14 +1592,8 @@ std::string serialize_comparison_json(const ComparisonResult& comparison) {
   s += "  \"deltas\": {\n";
   for (std::size_t i = 0; i < comparison.deltas.size(); ++i) {
     const ComparisonDelta& delta = comparison.deltas[i];
-    std::string value;
-    if (!delta.value.has_value()) {
-      value = "null";
-    } else if (delta.integer) {
-      value = std::to_string(static_cast<long long>(std::llround(*delta.value)));
-    } else {
-      value = fixed6_or_throw(*delta.value, delta.field.c_str());
-    }
+    // ComparisonDelta already carries exact decimal text (signed integer or fixed-6).
+    const std::string value = delta.value.has_value() ? *delta.value : "null";
     s += "    " + json_escape(delta.field) + ": " + value;
     s += (i + 1 < comparison.deltas.size()) ? ",\n" : "\n";
   }

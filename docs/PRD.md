@@ -275,7 +275,8 @@ Do not claim:
 - Production-grade congestion control.
 - Hardware acceleration.
 
-These can be future extensions.
+These can be future extensions. Evidence that v1 enforces and makes no claims beyond these
+limits is recorded in [`NON_GOALS.md`](NON_GOALS.md).
 
 ## 11. Final Deliverables
 

@@ -37,18 +37,6 @@ struct ReportMethod {
   std::uint32_t model_version = kModelVersionV1;
 };
 
-// Deterministic build/host metadata only; never timestamps or random IDs. Excluded from
-// compare_reports compatibility matching.
-struct ReportEnvironment {
-  std::string os = "linux";
-  std::string kernel = "unknown";
-  std::string arch = "unknown";
-  std::uint32_t logical_cpus = 1;
-  std::string compiler = "unknown";
-  std::string build_type = "unknown";
-  std::string sanitizers = "none";
-};
-
 struct ReportThreading {
   std::string topology = "raw";  // "raw" or "buffered"
   std::uint32_t thread_count = 3;
@@ -58,6 +46,7 @@ struct ReportTraffic {
   std::uint64_t offered = 0;
   std::uint64_t planned_loss_drops = 0;
   std::uint64_t planned_burst_drops = 0;
+  std::uint64_t planned_reorder_eligible_pairs = 0;
   std::uint64_t planned_reorder_pairs = 0;
   std::uint64_t send_attempts = 0;
   std::uint64_t sent_ok = 0;
@@ -73,7 +62,6 @@ struct ReportReceiver {
   std::uint64_t invalid_magic = 0;
   std::uint64_t invalid_version = 0;
   std::uint64_t invalid_flags = 0;
-  std::uint64_t invalid_session = 0;
   std::uint64_t invalid_oversized = 0;
   std::uint64_t invalid_payload_size = 0;
   std::uint64_t foreign_session = 0;
@@ -93,10 +81,12 @@ struct ReportDelivery {
   std::uint64_t late_dropped = 0;
   std::uint64_t buffer_overflow_dropped = 0;
   std::uint64_t admission_drops = 0;
+  std::uint64_t delivered_out_of_order = 0;
   std::optional<double> wire_loss_ratio;
   std::optional<double> wire_delivery_ratio;
   std::optional<double> offered_loss_ratio;
   std::optional<double> delivery_ratio;
+  std::optional<double> ordered_delivery_ratio;
 };
 
 struct ReportLatency {
@@ -147,7 +137,6 @@ struct ReportBuffer {
 struct ReportCompleteness {
   bool all_offers_resolved = true;
   bool stats_queue_overflow = false;
-  bool percentiles_valid = true;
   std::vector<std::string> checks;
 };
 
@@ -157,7 +146,6 @@ struct Report {
   std::string status = "completed";  // "completed", "incomplete", "aborted"
   ReportConfig config;
   ReportMethod method;
-  ReportEnvironment environment;
   ReportThreading threading;
   ReportTraffic traffic;
   ReportReceiver receiver;
@@ -171,10 +159,9 @@ struct Report {
 
 // ----- Canonical JSON -----
 
-// Writes fixed key order (top-level includes the deterministic environment block, which carries
-// no timestamps or random IDs and is excluded from comparison compatibility), fixed 6-decimal
-// ratios/means/throughput, null for unavailable values, no wall-clock metadata. Never emits
-// non-finite numbers (throws std::logic_error if present).
+// Writes fixed key order, fixed 6-decimal ratios/means/throughput, null for unavailable
+// values, and no provenance metadata (environment, session IDs, timestamps, random IDs).
+// Never emits non-finite numbers (throws std::logic_error if present).
 std::string serialize_report_json(const Report& report);
 
 struct ReportParseResult {
@@ -183,9 +170,11 @@ struct ReportParseResult {
   std::string error;
 };
 
-// Strict schema parser. Rejects unknown/missing keys, wrong types, non-finite numbers, bad
-// schema_version/kind/topology, and invalid status values. Does not reject reports merely because
-// their status is incomplete or their accounting checks failed; callers validate those.
+// Strict bounded schema parser (1 MiB, depth 64, 4096-byte strings, 64-byte number tokens,
+// 32 object members, 64 array elements; strict UTF-8; rejects BOM, duplicate decoded keys,
+// unknown/missing keys, trailing content, and decimal fields that are not exact non-negative
+// multiples of 0.000001). Accepts structurally valid incomplete/aborted/failed-check reports;
+// validate_report decides whether their accounting and identities are consistent.
 ReportParseResult parse_report_json(const std::string& json);
 
 enum class ReportErrorKind {
@@ -206,31 +195,31 @@ ReportLoadResult load_report_file(const std::string& path);
 
 // ----- Validation -----
 
-// Returns all failed accounting/integrity checks for the report's model values. Empty means valid.
-// This is pure and does not depend on status or completeness.checks.
+// Returns all failed accounting/integrity checks recomputed from the model without trusting
+// status or completeness.checks. Empty means valid.
 std::vector<std::string> validate_report(const Report& report);
 
-// True only for status == "completed", completeness.checks empty, completeness flags all good,
+// True only for status == "completed", completeness.checks empty, completeness flags good,
 // and validate_report empty.
 bool report_is_complete_and_consistent(const Report& report);
 
 // ----- Renderers -----
 
-// Human-readable summary. Incomplete/aborted or failed-check reports are visibly marked as such
-// and never rendered as normal complete results.
+// Human-readable ASCII summary (<=79 columns). Incomplete/aborted or failed-check reports
+// are visibly marked as such and never rendered as normal complete results.
 std::string render_report_table(const Report& report);
 
-// One flat CSV row plus header per METRICS_AND_REPORTS.md §7. Null values become empty fields.
+// One flat CSV row plus header per METRICS_AND_REPORTS.md. Null values become empty fields.
 std::string render_report_csv(const Report& report);
 
 // ----- Comparison -----
 
-// Deltas are candidate - baseline. Count/percentile/jitter keys are marked integer=true; ratio,
-// mean, throughput, and mean-occupancy keys are integer=false. null when either side is null.
+// Deltas are candidate - baseline. Integer keys carry exact signed decimal text; decimal
+// keys carry exact fixed-6 text; null is represented by std::nullopt.
 struct ComparisonDelta {
   std::string field;
   bool integer = false;
-  std::optional<double> value;
+  std::optional<std::string> value;
 };
 
 struct ComparisonResult {
@@ -242,7 +231,8 @@ struct ComparisonResult {
 };
 
 // Both reports must be complete/consistent and match on all scenario fields except
-// playout_delay_ns, buffer_capacity_packets, threading.topology/thread_count.
+// playout_delay_ns, buffer_capacity_packets, threading.topology/thread_count. Method
+// identity and planned loss/burst/reorder counts must also match.
 ComparisonResult compare_reports(const Report& baseline, const Report& candidate);
 
 std::string render_comparison_table(const ComparisonResult& comparison);

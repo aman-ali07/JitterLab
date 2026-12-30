@@ -43,22 +43,22 @@ Report make_buffered_report() {
   r.threading.thread_count = 4;
 
   r.traffic.offered = 10000;
-  r.traffic.planned_loss_drops = 20;
+  r.traffic.planned_loss_drops = 30;
   r.traffic.planned_burst_drops = 30;
+  r.traffic.planned_reorder_eligible_pairs = 40;
   r.traffic.planned_reorder_pairs = 25;
-  r.traffic.send_attempts = 9950;
+  r.traffic.send_attempts = 9940;
   r.traffic.sent_ok = 9940;
-  r.traffic.send_errors = 10;
+  r.traffic.send_errors = 0;
   r.traffic.scheduler_late_sends = 3;
   r.traffic.scheduler_lateness_mean_ns = 1234.5;
   r.traffic.scheduler_lateness_max_ns = 2000;
 
-  r.receiver.datagrams_total = 9927;
+  r.receiver.datagrams_total = 9925;
   r.receiver.invalid_short = 1;
   r.receiver.invalid_magic = 2;
   r.receiver.invalid_version = 0;
   r.receiver.invalid_flags = 1;
-  r.receiver.invalid_session = 2;
   r.receiver.invalid_oversized = 0;
   r.receiver.invalid_payload_size = 2;
   r.receiver.foreign_session = 4;
@@ -76,6 +76,8 @@ Report make_buffered_report() {
   r.delivery.late_dropped = 20;
   r.delivery.buffer_overflow_dropped = 24;
   r.delivery.admission_drops = 6;
+  r.delivery.delivered_out_of_order = 10;
+  r.delivery.ordered_delivery_ratio = 0.998985;   // (9850 - 10) / 9850
   r.delivery.wire_loss_ratio = 0.004024;          // 40 / 9940 rounded to 6 places
   r.delivery.wire_delivery_ratio = 0.995976;      // 9900 / 9940 rounded to 6 places
   r.delivery.offered_loss_ratio = 0.01;           // (10000 - 9900) / 10000
@@ -120,7 +122,6 @@ Report make_buffered_report() {
 
   r.completeness.all_offers_resolved = true;
   r.completeness.stats_queue_overflow = false;
-  r.completeness.percentiles_valid = true;
   r.completeness.checks.clear();
   return r;
 }
@@ -146,22 +147,22 @@ Report make_raw_report() {
   r.threading.thread_count = 3;
 
   r.traffic.offered = 10000;
-  r.traffic.planned_loss_drops = 20;
+  r.traffic.planned_loss_drops = 30;
   r.traffic.planned_burst_drops = 30;
+  r.traffic.planned_reorder_eligible_pairs = 40;
   r.traffic.planned_reorder_pairs = 25;
-  r.traffic.send_attempts = 9950;
+  r.traffic.send_attempts = 9940;
   r.traffic.sent_ok = 9940;
-  r.traffic.send_errors = 10;
+  r.traffic.send_errors = 0;
   r.traffic.scheduler_late_sends = 3;
   r.traffic.scheduler_lateness_mean_ns = 1234.5;
   r.traffic.scheduler_lateness_max_ns = 2000;
 
-  r.receiver.datagrams_total = 9927;
+  r.receiver.datagrams_total = 9925;
   r.receiver.invalid_short = 1;
   r.receiver.invalid_magic = 2;
   r.receiver.invalid_version = 0;
   r.receiver.invalid_flags = 1;
-  r.receiver.invalid_session = 2;
   r.receiver.invalid_oversized = 0;
   r.receiver.invalid_payload_size = 2;
   r.receiver.foreign_session = 4;
@@ -179,6 +180,8 @@ Report make_raw_report() {
   r.delivery.late_dropped = 0;
   r.delivery.buffer_overflow_dropped = 0;
   r.delivery.admission_drops = 0;
+  r.delivery.delivered_out_of_order = 20;
+  r.delivery.ordered_delivery_ratio = 0.997980;   // (9900 - 20) / 9900
   r.delivery.wire_loss_ratio = 0.004024;
   r.delivery.wire_delivery_ratio = 0.995976;
   r.delivery.offered_loss_ratio = 0.01;
@@ -223,7 +226,6 @@ Report make_raw_report() {
 
   r.completeness.all_offers_resolved = true;
   r.completeness.stats_queue_overflow = false;
-  r.completeness.percentiles_valid = true;
   r.completeness.checks.clear();
   return r;
 }
@@ -282,12 +284,14 @@ const char* const kExpectedCsvHeader =
     "schema_version,status,topology,thread_count,protocol_version,model_version,"
     "rate_pps,duration_s,payload_bytes,seed,loss_bp,burst_loss_bp,burst_length,"
     "delay_ns,jitter_ns,reorder_bp,playout_delay_ns,buffer_capacity_packets,"
-    "offered,planned_loss_drops,planned_burst_drops,planned_reorder_pairs,send_attempts,"
+    "offered,planned_loss_drops,planned_burst_drops,planned_reorder_eligible_pairs,"
+    "planned_reorder_pairs,send_attempts,"
     "sent_ok,send_errors,scheduler_late_sends,scheduler_lateness_mean_ns,"
     "scheduler_lateness_max_ns,"
     "datagrams_total,invalid_total,foreign_session,valid_datagrams,unique_arrivals,"
     "duplicates,out_of_order,stale_outside_window,admission_drops,clock_violations,"
-    "delivered,lost,expired_missing,late_dropped,overflow_dropped,"
+    "delivered,lost,expired_missing,late_dropped,delivery_buffer_overflow_dropped,"
+    "delivered_out_of_order,ordered_delivery_ratio,"
     "wire_loss_ratio,wire_delivery_ratio,offered_loss_ratio,delivery_ratio,"
     "wire_samples,wire_mean_ns,wire_p50_ns,wire_p95_ns,wire_p99_ns,wire_max_ns,"
     "delivery_samples,delivery_mean_ns,delivery_p50_ns,delivery_p95_ns,delivery_p99_ns,delivery_max_ns,"
@@ -413,12 +417,12 @@ TEST(Report, JsonRoundTripAndCanonical) {
   EXPECT_EQ(serialize_report_json(parsed.report), json);
   EXPECT_EQ(parsed.report.config.seed, 42u);
   EXPECT_EQ(parsed.report.traffic.offered, 10000u);
+  EXPECT_EQ(parsed.report.traffic.planned_reorder_eligible_pairs, 40u);
   EXPECT_EQ(parsed.report.traffic.planned_reorder_pairs, 25u);
-  EXPECT_EQ(parsed.report.receiver.invalid_session, 2u);
-  EXPECT_EQ(parsed.report.environment.os, "linux");
-  EXPECT_EQ(parsed.report.environment.logical_cpus, 1u);
   EXPECT_EQ(parsed.report.buffer.occupancy_peak_packets, 120u);
+  EXPECT_EQ(parsed.report.delivery.delivered_out_of_order, 10u);
   EXPECT_EQ(parsed.report.delivery.delivery_ratio, 0.985);
+  EXPECT_EQ(parsed.report.delivery.ordered_delivery_ratio, 0.998985);
   EXPECT_EQ(parsed.report.completeness.checks.size(), 0u);
 
   // Parsing accepts surrounding whitespace.
@@ -440,11 +444,12 @@ TEST(Report, JsonRoundTripAndCanonical) {
   EXPECT_EQ(json.back(), '\n');
 
   // Fixed 6 decimals for ratios, means, throughput, and mean occupancy.
-  EXPECT_NE(json.find("\"os\": \"linux\""), std::string::npos);
-  EXPECT_NE(json.find("\"compiler\": \"unknown\""), std::string::npos);
-  EXPECT_NE(json.find("\"logical_cpus\": 1"), std::string::npos);
+  EXPECT_EQ(json.find("\"environment\""), std::string::npos);
+  EXPECT_EQ(json.find("\"invalid_session\""), std::string::npos);
+  EXPECT_NE(json.find("\"planned_reorder_eligible_pairs\": 40"), std::string::npos);
   EXPECT_NE(json.find("\"planned_reorder_pairs\": 25"), std::string::npos);
-  EXPECT_NE(json.find("\"invalid_session\": 2"), std::string::npos);
+  EXPECT_NE(json.find("\"delivered_out_of_order\": 10"), std::string::npos);
+  EXPECT_NE(json.find("\"ordered_delivery_ratio\": 0.998985"), std::string::npos);
   EXPECT_NE(json.find("\"scheduler_lateness_mean_ns\": 1234.500000"), std::string::npos);
   EXPECT_NE(json.find("\"wire_loss_ratio\": 0.004024"), std::string::npos);
   EXPECT_NE(json.find("\"wire_delivery_ratio\": 0.995976"), std::string::npos);
@@ -462,10 +467,10 @@ TEST(Report, JsonRoundTripAndCanonical) {
   EXPECT_NE(json.find("\"offered\": 10000,"), std::string::npos);
   EXPECT_EQ(json.find("\"offered\": 10000.000000"), std::string::npos);
 
-  // Top-level key order.
+  // Top-level key order (no environment block).
   const std::vector<std::string> top_order = {
       "\"schema_version\"", "\"kind\"",        "\"status\"",     "  \"config\": {",
-      "  \"method\": {",    "  \"environment\": {", "  \"threading\": {", "  \"traffic\": {",
+      "  \"method\": {",    "  \"threading\": {", "  \"traffic\": {",
       "  \"receiver\": {",  "  \"delivery\": {",  "  \"latency\": {",  "  \"jitter\": {",
       "  \"throughput\": {", "  \"buffer\": {",    "  \"completeness\": {"};
   for (std::size_t i = 0; i + 1 < top_order.size(); ++i) {
@@ -501,23 +506,29 @@ TEST(Report, JsonRoundTripAndCanonical) {
                  "    \"burst_length\"", "    \"delay_ns\"", "    \"jitter_ns\"",
                  "    \"reorder_bp\"", "    \"playout_delay_ns\"",
                  "    \"buffer_capacity_packets\""});
-  expect_before(section("  \"environment\": {", "  \"threading\": {"),
-                {"    \"os\"", "    \"kernel\"", "    \"arch\"", "    \"logical_cpus\"",
-                 "    \"compiler\"", "    \"build_type\"", "    \"sanitizers\""});
   expect_before(section("  \"traffic\": {", "  \"receiver\": {"),
                 {"    \"offered\"", "    \"planned_loss_drops\"",
-                 "    \"planned_burst_drops\"", "    \"planned_reorder_pairs\"",
+                 "    \"planned_burst_drops\"",
+                 "    \"planned_reorder_eligible_pairs\"",
+                 "    \"planned_reorder_pairs\"",
                  "    \"send_attempts\"", "    \"sent_ok\"", "    \"send_errors\"",
                  "    \"scheduler_late_sends\"", "    \"scheduler_lateness_mean_ns\"",
                  "    \"scheduler_lateness_max_ns\""});
   expect_before(section("  \"receiver\": {", "  \"delivery\": {"),
                 {"    \"datagrams_total\"", "    \"invalid_short\"", "    \"invalid_magic\"",
-                 "    \"invalid_version\"", "    \"invalid_flags\"", "    \"invalid_session\"",
+                 "    \"invalid_version\"", "    \"invalid_flags\"",
                  "    \"invalid_oversized\"", "    \"invalid_payload_size\"",
                  "    \"foreign_session\"", "    \"valid_datagrams\"",
                  "    \"unique_arrivals\"", "    \"duplicates\"", "    \"out_of_order\"",
                  "    \"stale_outside_window\"", "    \"admission_drops\"",
                  "    \"clock_violations\""});
+  expect_before(section("  \"delivery\": {", "  \"latency\": {"),
+                {"    \"delivered\"", "    \"lost\"", "    \"expired_missing\"",
+                 "    \"late_dropped\"", "    \"buffer_overflow_dropped\"",
+                 "    \"admission_drops\"", "    \"delivered_out_of_order\"",
+                 "    \"ordered_delivery_ratio\"", "    \"wire_loss_ratio\"",
+                 "    \"wire_delivery_ratio\"", "    \"offered_loss_ratio\"",
+                 "    \"delivery_ratio\""});
   expect_before(section("  \"buffer\": {", "  \"completeness\": {"),
                 {"    \"enabled\"", "    \"capacity_packets\"", "    \"playout_delay_ns\"",
                  "    \"admitted\"", "    \"delivered\"", "    \"late_dropped\"",
@@ -526,7 +537,7 @@ TEST(Report, JsonRoundTripAndCanonical) {
                  "    \"occupancy_end_packets\""});
   expect_before(section("  \"completeness\": {", "\n}"),
                 {"    \"all_offers_resolved\"", "    \"stats_queue_overflow\"",
-                 "    \"percentiles_valid\"", "    \"checks\""});
+                 "    \"checks\""});
 
   // Raw report round-trips and emits null for disabled buffer statistics.
   const std::string raw_json = serialize_report_json(raw);
@@ -602,17 +613,30 @@ TEST(Report, RejectInvalidSchema) {
       "missing nested field",
       replace_first(base, "    \"capacity_packets\": 4096,\n", ""));
   cases.emplace_back(
-      "missing environment field",
-      replace_first(base, "    \"logical_cpus\": 1,\n", ""));
+      "unexpected environment block",
+      replace_first(base, "  \"threading\": {",
+                    "  \"environment\": {\n    \"os\": \"linux\"\n  },\n"
+                    "  \"threading\": {"));
   cases.emplace_back(
-      "wrong type for environment string",
-      replace_first(base, "\"os\": \"linux\"", "\"os\": 1"));
+      "unexpected invalid_session field",
+      replace_first(base, "    \"invalid_oversized\": 0,\n",
+                    "    \"invalid_oversized\": 0,\n    \"invalid_session\": 2,\n"));
+  cases.emplace_back(
+      "missing planned_reorder_eligible_pairs",
+      replace_first(base, "    \"planned_reorder_eligible_pairs\": 40,\n", ""));
   cases.emplace_back(
       "missing planned_reorder_pairs",
       replace_first(base, "    \"planned_reorder_pairs\": 25,\n", ""));
   cases.emplace_back(
-      "missing invalid_session",
-      replace_first(base, "    \"invalid_session\": 2,\n", ""));
+      "missing delivered_out_of_order",
+      replace_first(base, "    \"delivered_out_of_order\": 10,\n", ""));
+  cases.emplace_back(
+      "missing ordered_delivery_ratio",
+      replace_first(base, "    \"ordered_delivery_ratio\": 0.998985,\n", ""));
+  cases.emplace_back(
+      "unexpected completeness percentiles_valid",
+      replace_first(base, "    \"checks\": []\n",
+                    "    \"percentiles_valid\": true,\n    \"checks\": []\n"));
   cases.emplace_back("wrong type for integer",
                      replace_first(base, "\"rate_pps\": 1000", "\"rate_pps\": \"1000\""));
   cases.emplace_back("wrong type for boolean",
@@ -715,11 +739,19 @@ TEST(Report, CsvMatchesJson) {
   const std::string csv = render_report_csv(buffered);
   const CsvTable table = parse_csv(csv);
 
-  // The spec header in METRICS_AND_REPORTS.md §7 has 76 columns.
+  // Schema v1 synthesis header has 79 columns with unique names.
   EXPECT_EQ(std::string(kExpectedCsvHeader), csv.substr(0, csv.find('\n')));
-  EXPECT_EQ(table.header.size(), 76u);
-  ASSERT_EQ(table.row.size(), 76u);
+  EXPECT_EQ(table.header.size(), 79u);
+  ASSERT_EQ(table.row.size(), 79u);
   EXPECT_EQ(table.header, split_fields(kExpectedCsvHeader));
+  {
+    std::vector<std::string> sorted = table.header;
+    std::sort(sorted.begin(), sorted.end());
+    EXPECT_EQ(std::unique(sorted.begin(), sorted.end()), sorted.end());
+  }
+  for (const char* absent : {"environment", "invalid_session", "overflow_dropped"}) {
+    EXPECT_EQ(column_index(table.header, absent), table.header.size()) << absent;
+  }
   EXPECT_EQ(csv.find('\n', csv.find('\n', 0) + 1), csv.size() - 1);
 
   auto value = [&](const std::string& name, std::size_t occurrence = 0) {
@@ -752,17 +784,18 @@ TEST(Report, CsvMatchesJson) {
 
   // Traffic, receiver, delivery.
   EXPECT_EQ(value("offered"), "10000");
-  EXPECT_EQ(value("planned_loss_drops"), "20");
+  EXPECT_EQ(value("planned_loss_drops"), "30");
   EXPECT_EQ(value("planned_burst_drops"), "30");
+  EXPECT_EQ(value("planned_reorder_eligible_pairs"), "40");
   EXPECT_EQ(value("planned_reorder_pairs"), "25");
-  EXPECT_EQ(value("send_attempts"), "9950");
+  EXPECT_EQ(value("send_attempts"), "9940");
   EXPECT_EQ(value("sent_ok"), "9940");
-  EXPECT_EQ(value("send_errors"), "10");
+  EXPECT_EQ(value("send_errors"), "0");
   EXPECT_EQ(value("scheduler_late_sends"), "3");
   EXPECT_EQ(value("scheduler_lateness_mean_ns"), "1234.500000");
   EXPECT_EQ(value("scheduler_lateness_max_ns"), "2000");
-  EXPECT_EQ(value("datagrams_total"), "9927");
-  EXPECT_EQ(value("invalid_total"), "8");
+  EXPECT_EQ(value("datagrams_total"), "9925");
+  EXPECT_EQ(value("invalid_total"), "6");
   EXPECT_EQ(value("foreign_session"), "4");
   EXPECT_EQ(value("valid_datagrams"), "9915");
   EXPECT_EQ(value("unique_arrivals"), "9900");
@@ -775,8 +808,10 @@ TEST(Report, CsvMatchesJson) {
   EXPECT_EQ(value("lost"), "40");
   EXPECT_EQ(value("expired_missing"), "40");
   EXPECT_EQ(value("late_dropped"), "20");
-  EXPECT_EQ(value("overflow_dropped"), "24");
+  EXPECT_EQ(value("delivery_buffer_overflow_dropped"), "24");
   EXPECT_EQ(value("buffer_overflow_dropped"), "24");
+  EXPECT_EQ(value("delivered_out_of_order"), "10");
+  EXPECT_EQ(value("ordered_delivery_ratio"), "0.998985");
   EXPECT_EQ(value("wire_loss_ratio"), "0.004024");
   EXPECT_EQ(value("wire_delivery_ratio"), "0.995976");
   EXPECT_EQ(value("offered_loss_ratio"), "0.010000");
@@ -829,7 +864,7 @@ TEST(Report, CsvMatchesJson) {
   // Raw report: null buffer statistics serialize as empty fields, never 0 or "null".
   const Report raw = make_raw_report();
   const CsvTable raw_table = parse_csv(render_report_csv(raw));
-  ASSERT_EQ(raw_table.row.size(), 76u);
+  ASSERT_EQ(raw_table.row.size(), 79u);
   for (const char* null_column :
        {"buffer_admitted", "buffer_delivered", "buffer_late_dropped",
         "buffer_expired_missing", "buffer_occupancy_peak_packets",
@@ -839,8 +874,13 @@ TEST(Report, CsvMatchesJson) {
   }
   // Buffer-block overflow is empty; delivery overflow is still 0.
   EXPECT_EQ(csv_value(raw_table.header, raw_table.row, "buffer_overflow_dropped"), "");
-  EXPECT_EQ(csv_value(raw_table.header, raw_table.row, "overflow_dropped"), "0");
+  EXPECT_EQ(csv_value(raw_table.header, raw_table.row,
+                      "delivery_buffer_overflow_dropped"),
+            "0");
   EXPECT_EQ(csv_value(raw_table.header, raw_table.row, "buffer_enabled"), "false");
+  EXPECT_EQ(csv_value(raw_table.header, raw_table.row, "delivered_out_of_order"), "20");
+  EXPECT_EQ(csv_value(raw_table.header, raw_table.row, "ordered_delivery_ratio"),
+            "0.997980");
 
   // Optional nulls anywhere become empty fields.
   Report nulls = make_buffered_report();
@@ -874,18 +914,21 @@ TEST(Report, CompareCompatibility) {
   ComparisonResult same = compare_reports(raw, buffered);
   ASSERT_TRUE(same.compatible) << same.error;
   EXPECT_TRUE(same.error.empty());
-  EXPECT_EQ(same.deltas.size(), 27u);
+  EXPECT_EQ(same.deltas.size(), 30u);
 
   const std::vector<std::string> integer_keys = {
       "offered", "sent_ok", "delivered", "lost", "expired_missing", "late_dropped",
-      "buffer_overflow_dropped", "wire_p50_ns", "wire_p95_ns", "wire_p99_ns",
+      "buffer_overflow_dropped", "admission_drops", "delivered_out_of_order",
+      "wire_p50_ns", "wire_p95_ns", "wire_p99_ns",
       "delivery_p50_ns", "delivery_p95_ns", "delivery_p99_ns", "wire_jitter_ns",
       "occupancy_peak_packets", "occupancy_end_packets"};
   const std::vector<std::string> double_keys = {
       "wire_loss_ratio", "wire_delivery_ratio", "offered_loss_ratio", "delivery_ratio",
+      "ordered_delivery_ratio",
       "wire_mean_ns", "delivery_mean_ns", "sent_payload_bytes_per_s",
       "delivered_payload_bytes_per_s", "sent_packets_per_s", "delivered_packets_per_s",
       "occupancy_mean_packets"};
+  EXPECT_EQ(integer_keys.size() + double_keys.size(), 30u);
   for (const std::string& key : integer_keys) {
     const ComparisonDelta* delta = find_delta(same, key);
     ASSERT_NE(delta, nullptr) << key;
@@ -897,52 +940,64 @@ TEST(Report, CompareCompatibility) {
     EXPECT_FALSE(delta->integer) << key;
   }
 
-  auto expect_delta = [&](const std::string& field, double expected) {
+  auto expect_delta = [&](const std::string& field, const std::string& expected) {
     const ComparisonDelta* delta = find_delta(same, field);
     ASSERT_NE(delta, nullptr) << field;
     ASSERT_TRUE(delta->value.has_value()) << field;
-    EXPECT_NEAR(*delta->value, expected, 1e-9) << field;
+    EXPECT_EQ(*delta->value, expected) << field;
   };
   auto expect_null_delta = [&](const std::string& field) {
     const ComparisonDelta* delta = find_delta(same, field);
     ASSERT_NE(delta, nullptr) << field;
     EXPECT_FALSE(delta->value.has_value()) << field;
   };
-  expect_delta("offered", 0.0);
-  expect_delta("sent_ok", 0.0);
-  expect_delta("delivered", -50.0);
-  expect_delta("lost", 0.0);
-  expect_delta("expired_missing", 40.0);
-  expect_delta("late_dropped", 20.0);
-  expect_delta("buffer_overflow_dropped", 24.0);
-  expect_delta("wire_p50_ns", 0.0);
-  expect_delta("wire_p95_ns", 0.0);
-  expect_delta("wire_p99_ns", 0.0);
-  expect_delta("delivery_p50_ns", 39000000.0);
-  expect_delta("delivery_p95_ns", 38500000.0);
-  expect_delta("delivery_p99_ns", 38000000.0);
-  expect_delta("wire_jitter_ns", 0.0);
+  expect_delta("offered", "0");
+  expect_delta("sent_ok", "0");
+  expect_delta("delivered", "-50");
+  expect_delta("lost", "0");
+  expect_delta("expired_missing", "40");
+  expect_delta("late_dropped", "20");
+  expect_delta("buffer_overflow_dropped", "24");
+  expect_delta("admission_drops", "6");
+  expect_delta("delivered_out_of_order", "-10");
+  expect_delta("wire_p50_ns", "0");
+  expect_delta("wire_p95_ns", "0");
+  expect_delta("wire_p99_ns", "0");
+  expect_delta("delivery_p50_ns", "39000000");
+  expect_delta("delivery_p95_ns", "38500000");
+  expect_delta("delivery_p99_ns", "38000000");
+  expect_delta("wire_jitter_ns", "0");
   expect_null_delta("occupancy_peak_packets");
   expect_null_delta("occupancy_end_packets");
-  expect_delta("wire_loss_ratio", 0.0);
-  expect_delta("wire_delivery_ratio", 0.0);
-  expect_delta("offered_loss_ratio", 0.0);
-  expect_delta("delivery_ratio", -0.005);
-  expect_delta("wire_mean_ns", 0.0);
-  expect_delta("delivery_mean_ns", 39000000.25);
-  expect_delta("sent_payload_bytes_per_s", 0.0);
-  expect_delta("delivered_payload_bytes_per_s", -1280.0);
-  expect_delta("sent_packets_per_s", 0.0);
-  expect_delta("delivered_packets_per_s", -5.0);
+  expect_delta("wire_loss_ratio", "0.000000");
+  expect_delta("wire_delivery_ratio", "0.000000");
+  expect_delta("offered_loss_ratio", "0.000000");
+  expect_delta("delivery_ratio", "-0.005000");
+  expect_delta("ordered_delivery_ratio", "0.001005");
+  expect_delta("wire_mean_ns", "0.000000");
+  expect_delta("delivery_mean_ns", "39000000.250000");
+  expect_delta("sent_payload_bytes_per_s", "0.000000");
+  expect_delta("delivered_payload_bytes_per_s", "-1280.000000");
+  expect_delta("sent_packets_per_s", "0.000000");
+  expect_delta("delivered_packets_per_s", "-5.000000");
   expect_null_delta("occupancy_mean_packets");
 
-  // Reversed comparison flips the signs.
+  // Reversed comparison flips the signs and never emits negative zero.
   ComparisonResult reversed = compare_reports(buffered, raw);
   ASSERT_TRUE(reversed.compatible) << reversed.error;
   const ComparisonDelta* reversed_delivered = find_delta(reversed, "delivered");
   ASSERT_NE(reversed_delivered, nullptr);
   ASSERT_TRUE(reversed_delivered->value.has_value());
-  EXPECT_NEAR(*reversed_delivered->value, 50.0, 1e-9);
+  EXPECT_EQ(*reversed_delivered->value, "50");
+  const ComparisonDelta* reversed_ordered =
+      find_delta(reversed, "ordered_delivery_ratio");
+  ASSERT_NE(reversed_ordered, nullptr);
+  ASSERT_TRUE(reversed_ordered->value.has_value());
+  EXPECT_EQ(*reversed_ordered->value, "-0.001005");
+  const ComparisonDelta* zero_ratio = find_delta(reversed, "wire_loss_ratio");
+  ASSERT_NE(zero_ratio, nullptr);
+  ASSERT_TRUE(zero_ratio->value.has_value());
+  EXPECT_EQ(*zero_ratio->value, "0.000000");
 
   // Comparison JSON shape and key order.
   const std::string cj = serialize_comparison_json(same);
@@ -967,6 +1022,9 @@ TEST(Report, CompareCompatibility) {
   EXPECT_NE(deltas_block.find("    \"expired_missing\": 40,\n"), std::string::npos);
   EXPECT_NE(deltas_block.find("    \"buffer_overflow_dropped\": 24,\n"),
             std::string::npos);
+  EXPECT_NE(deltas_block.find("    \"admission_drops\": 6,\n"), std::string::npos);
+  EXPECT_NE(deltas_block.find("    \"delivered_out_of_order\": -10,\n"),
+            std::string::npos);
   EXPECT_NE(deltas_block.find("    \"delivery_p50_ns\": 39000000,\n"),
             std::string::npos);
   EXPECT_NE(deltas_block.find("    \"occupancy_peak_packets\": null,\n"),
@@ -977,24 +1035,30 @@ TEST(Report, CompareCompatibility) {
             std::string::npos);
   EXPECT_NE(deltas_block.find("    \"delivery_ratio\": -0.005000,\n"),
             std::string::npos);
+  EXPECT_NE(deltas_block.find("    \"ordered_delivery_ratio\": 0.001005,\n"),
+            std::string::npos);
   EXPECT_NE(deltas_block.find("    \"delivery_mean_ns\": 39000000.250000,\n"),
             std::string::npos);
   EXPECT_NE(deltas_block.find("    \"delivered_payload_bytes_per_s\": -1280.000000,\n"),
             std::string::npos);
   EXPECT_NE(deltas_block.find("    \"delivered_packets_per_s\": -5.000000,\n"),
             std::string::npos);
+  EXPECT_EQ(deltas_block.find("-0.000000"), std::string::npos);
 
-  // Delta key order matches the specification.
+  // Delta key order matches the specification (30 keys).
   const std::vector<std::string> delta_order = {
       "\"offered\"", "\"sent_ok\"", "\"delivered\"", "\"lost\"",
       "\"expired_missing\"", "\"late_dropped\"", "\"buffer_overflow_dropped\"",
+      "\"admission_drops\"", "\"delivered_out_of_order\"",
       "\"wire_p50_ns\"", "\"wire_p95_ns\"", "\"wire_p99_ns\"", "\"delivery_p50_ns\"",
       "\"delivery_p95_ns\"", "\"delivery_p99_ns\"", "\"wire_jitter_ns\"",
       "\"occupancy_peak_packets\"", "\"occupancy_end_packets\"", "\"wire_loss_ratio\"",
       "\"wire_delivery_ratio\"", "\"offered_loss_ratio\"", "\"delivery_ratio\"",
-      "\"wire_mean_ns\"", "\"delivery_mean_ns\"", "\"sent_payload_bytes_per_s\"",
+      "\"ordered_delivery_ratio\"", "\"wire_mean_ns\"", "\"delivery_mean_ns\"",
+      "\"sent_payload_bytes_per_s\"",
       "\"delivered_payload_bytes_per_s\"", "\"sent_packets_per_s\"",
       "\"delivered_packets_per_s\"", "\"occupancy_mean_packets\""};
+  ASSERT_EQ(delta_order.size(), 30u);
   std::size_t cursor = 0;
   for (const std::string& key : delta_order) {
     const std::size_t pos = deltas_block.find(key);
@@ -1025,6 +1089,8 @@ TEST(Report, CompareCompatibility) {
   // Changed scenario fields are incompatible.
   using Mutation = std::function<void(Report&)>;
   const std::vector<std::pair<std::string, std::pair<std::string, Mutation>>> mutations = {
+      {"schema version",
+       {"schema_version", [](Report& r) { r.schema_version = 2; }}},
       {"seed", {"seed", [](Report& r) { r.config.seed = 43; }}},
       {"rate", {"rate_pps", [](Report& r) { r.config.rate_pps = 2000; }}},
       {"payload",
@@ -1040,10 +1106,40 @@ TEST(Report, CompareCompatibility) {
       {"delay", {"delay_ns", [](Report& r) { r.config.delay_ns = 6000000; }}},
       {"jitter", {"jitter_ns", [](Report& r) { r.config.jitter_ns = 2000000; }}},
       {"reorder", {"reorder_bp", [](Report& r) { r.config.reorder_bp = 60; }}},
+      {"network path",
+       {"method.network_path", [](Report& r) { r.method.network_path = "ipv4_other"; }}},
+      {"impairment placement",
+       {"method.impairment_placement",
+        [](Report& r) { r.method.impairment_placement = "receiver_after_recvfrom"; }}},
+      {"clock", {"method.clock", [](Report& r) { r.method.clock = "clock_realtime"; }}},
+      {"percentile method",
+       {"method.percentile_method",
+        [](Report& r) { r.method.percentile_method = "linear"; }}},
+      {"jitter estimator",
+       {"method.jitter_estimator",
+        [](Report& r) { r.method.jitter_estimator = "other_v1"; }}},
       {"protocol version",
        {"method.protocol_version", [](Report& r) { r.method.protocol_version = 2; }}},
       {"model version",
        {"method.model_version", [](Report& r) { r.method.model_version = 2; }}},
+      {"planned loss drops",
+       {"planned_loss_drops",
+        [](Report& r) {
+          r.traffic.planned_loss_drops += 1;
+          r.traffic.planned_burst_drops -= 1;
+        }}},
+      {"planned burst drops",
+       {"planned_burst_drops",
+        [](Report& r) {
+          r.traffic.planned_burst_drops += 1;
+          r.traffic.planned_loss_drops -= 1;
+        }}},
+      {"planned reorder eligible pairs",
+       {"planned_reorder_eligible_pairs",
+        [](Report& r) { r.traffic.planned_reorder_eligible_pairs += 1; }}},
+      {"planned reorder pairs",
+       {"planned_reorder_pairs",
+        [](Report& r) { r.traffic.planned_reorder_pairs += 1; }}},
   };
   for (const auto& entry : mutations) {
     SCOPED_TRACE(entry.first);
@@ -1073,16 +1169,7 @@ TEST(Report, CompareCompatibility) {
   ComparisonResult allowed_result = compare_reports(raw, allowed);
   EXPECT_TRUE(allowed_result.compatible) << allowed_result.error;
   EXPECT_TRUE(allowed_result.error.empty());
-  EXPECT_EQ(allowed_result.deltas.size(), 27u);
-
-  // Environment metadata is excluded from compatibility matching.
-  Report different_environment = buffered;
-  different_environment.environment.kernel = "6.9.0-test";
-  different_environment.environment.sanitizers = "address";
-  ASSERT_TRUE(report_is_complete_and_consistent(different_environment))
-      << join_failures(validate_report(different_environment));
-  ComparisonResult environment_result = compare_reports(raw, different_environment);
-  EXPECT_TRUE(environment_result.compatible) << environment_result.error;
+  EXPECT_EQ(allowed_result.deltas.size(), 30u);
 
   // Incomplete/inconsistent reports are incomparable.
   Report incomplete_baseline = raw;
@@ -1115,11 +1202,8 @@ TEST(Report, CompareCompatibility) {
   EXPECT_FALSE(failed_base.compatible);
   EXPECT_NE(failed_base.error.find("baseline"), std::string::npos);
 
-  // Incompatible comparison JSON is still valid and marked incompatible.
-  const std::string incompatible_json = serialize_comparison_json(incomplete);
-  EXPECT_NE(incompatible_json.find("\"compatible\": false,"), std::string::npos);
-  EXPECT_NE(incompatible_json.find("\"error\": "), std::string::npos);
-  EXPECT_EQ(incompatible_json.find("\"deltas\""), std::string::npos);
+  // Incompatible comparison JSON is not emitted at all.
+  EXPECT_THROW(serialize_comparison_json(incomplete), std::logic_error);
 
   // Comparison table for a compatible result.
   const std::string table = render_comparison_table(same);
@@ -1146,6 +1230,20 @@ TEST(Report, CompareCompatibility) {
   EXPECT_NE(p50_line.find("1000000"), std::string::npos);
   EXPECT_NE(p50_line.find("40000000"), std::string::npos);
   EXPECT_NE(p50_line.find("39000000"), std::string::npos);
+  EXPECT_NE(table.find("ordered_delivery_ratio"), std::string::npos);
+  EXPECT_NE(table.find("admission_drops"), std::string::npos);
+
+  // Wide decimal values must keep a separator between numeric columns.
+  Report wide = raw;
+  wide.latency.wire_mean = 10226511.013781;
+  ComparisonResult wide_result;
+  wide_result.compatible = true;
+  wide_result.baseline = wide;
+  wide_result.candidate = wide;
+  wide_result.deltas.push_back({"wire_mean_ns", false, "0.000000"});
+  const std::string wide_table = render_comparison_table(wide_result);
+  EXPECT_NE(wide_table.find("10226511.013781 10226511.013781"),
+            std::string::npos);
 }
 
 // ------------------------ Report.IncompleteNotRenderedAsComplete -------------
@@ -1163,20 +1261,45 @@ TEST(Report, IncompleteNotRenderedAsComplete) {
   EXPECT_NE(clean_table.find("same-host monotonic latency"), std::string::npos);
   EXPECT_NE(clean_table.find("buffered: jitter buffer enabled"), std::string::npos);
   EXPECT_NE(clean_table.find("Topology: buffered (4 threads"), std::string::npos);
+  EXPECT_NE(clean_table.find("planned_reorder_eligible_pairs=40"), std::string::npos);
   EXPECT_NE(clean_table.find("planned_reorder_pairs=25"), std::string::npos);
-  EXPECT_NE(clean_table.find("invalid_session=2"), std::string::npos);
+  EXPECT_EQ(clean_table.find("invalid_session"), std::string::npos);
   EXPECT_NE(clean_table.find("delivered=9850"), std::string::npos);
-  EXPECT_NE(clean_table.find("wire_loss_ratio=0.004024"), std::string::npos);
-  EXPECT_NE(clean_table.find("delivery_ratio=0.985000"), std::string::npos);
-  EXPECT_NE(clean_table.find("occupancy_mean_packets=37.500000"), std::string::npos);
-  EXPECT_NE(clean_table.find("Completeness failures:\n  none\n"), std::string::npos);
+  EXPECT_NE(clean_table.find("delivered_out_of_order=10"), std::string::npos);
+  EXPECT_NE(clean_table.find("wire_loss_ratio=0.40%"), std::string::npos);
+  EXPECT_NE(clean_table.find("delivery_ratio=98.50%"), std::string::npos);
+  EXPECT_NE(clean_table.find("ordered_delivery_ratio=99.90%"), std::string::npos);
+  EXPECT_NE(clean_table.find("occupancy_mean_packets=37.500"), std::string::npos);
+  EXPECT_EQ(clean_table.find("Completeness failures"), std::string::npos);
 
   const std::string raw_table = render_report_table(raw);
   EXPECT_NE(raw_table.find("Result: COMPLETE"), std::string::npos);
   EXPECT_NE(raw_table.find("raw: no jitter buffer"), std::string::npos);
   EXPECT_NE(raw_table.find("enabled=false"), std::string::npos);
-  EXPECT_NE(raw_table.find("capacity_packets=null"), std::string::npos);
-  EXPECT_NE(raw_table.find("occupancy_peak_packets=null"), std::string::npos);
+  EXPECT_NE(raw_table.find("capacity_packets=n/a"), std::string::npos);
+  EXPECT_NE(raw_table.find("occupancy_peak_packets=n/a"), std::string::npos);
+
+  // Table is ASCII-only and <=79 columns on every line.
+  auto check_table_shape = [](const std::string& table) {
+    std::size_t line_start = 0;
+    while (line_start < table.size()) {
+      const std::size_t newline = table.find('\n', line_start);
+      const std::size_t line_end =
+          newline == std::string::npos ? table.size() : newline;
+      const std::string line_of_table = table.substr(line_start, line_end - line_start);
+      EXPECT_LE(line_of_table.size(), 79u) << line_of_table;
+      for (const char ch : line_of_table) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        EXPECT_TRUE(c >= 0x20 && c <= 0x7e) << "non-ASCII char in: " << line_of_table;
+      }
+      if (newline == std::string::npos) {
+        break;
+      }
+      line_start = newline + 1;
+    }
+  };
+  check_table_shape(clean_table);
+  check_table_shape(raw_table);
 
   // Incomplete report: visibly marked, failed checks rendered.
   Report incomplete = buffered;
@@ -1192,6 +1315,7 @@ TEST(Report, IncompleteNotRenderedAsComplete) {
   EXPECT_NE(incomplete_table.find("stats_queue_overflow is true"), std::string::npos);
   EXPECT_NE(incomplete_table.find("stats queue overflow"), std::string::npos);
   EXPECT_NE(incomplete_table.find("Completeness failures:\n  - "), std::string::npos);
+  check_table_shape(incomplete_table);
   EXPECT_NE(render_report_csv(incomplete).find("1,incomplete,buffered,"), std::string::npos);
 
   // Aborted report.
@@ -1202,6 +1326,7 @@ TEST(Report, IncompleteNotRenderedAsComplete) {
   EXPECT_NE(aborted_table.find("Status: aborted"), std::string::npos);
   EXPECT_NE(aborted_table.find("NOT A VALID COMPLETE RESULT"), std::string::npos);
   EXPECT_EQ(aborted_table.find("Result: COMPLETE"), std::string::npos);
+  check_table_shape(aborted_table);
 
   // Completed status but failed accounting check.
   Report failed = buffered;
@@ -1216,6 +1341,7 @@ TEST(Report, IncompleteNotRenderedAsComplete) {
   EXPECT_EQ(failed_table.find("Result: COMPLETE"), std::string::npos);
   EXPECT_NE(failed_table.find("valid_datagrams != unique_arrivals"), std::string::npos);
   EXPECT_NE(failed_table.find("Completeness failures:\n  - "), std::string::npos);
+  check_table_shape(failed_table);
 
   // Completed status but non-empty completeness.checks.
   Report checked = buffered;
@@ -1234,7 +1360,6 @@ TEST(Report, IncompleteNotRenderedAsComplete) {
   flag_fail.completeness.stats_queue_overflow = true;
   EXPECT_FALSE(report_is_complete_and_consistent(flag_fail));
   flag_fail = buffered;
-  flag_fail.completeness.percentiles_valid = false;
   flag_fail.latency.percentiles_valid = false;
   flag_fail.latency.wire_mean = std::nullopt;
   flag_fail.latency.wire_p50 = std::nullopt;
@@ -1249,7 +1374,7 @@ TEST(Report, IncompleteNotRenderedAsComplete) {
   EXPECT_FALSE(report_is_complete_and_consistent(flag_fail));
   const std::string flag_table = render_report_table(flag_fail);
   EXPECT_NE(flag_table.find("NOT A VALID COMPLETE RESULT"), std::string::npos);
-  EXPECT_NE(flag_table.find("percentiles_valid is false"), std::string::npos);
+  EXPECT_NE(flag_table.find("latency.percentiles_valid is false"), std::string::npos);
 
   // Parser accepts structurally valid incomplete reports; validation decides.
   const std::string incomplete_json = serialize_report_json(incomplete);
@@ -1261,7 +1386,6 @@ TEST(Report, IncompleteNotRenderedAsComplete) {
   // Rendering never throws on an incomplete report with unavailable statistics.
   Report sparse = buffered;
   sparse.status = "incomplete";
-  sparse.completeness.percentiles_valid = false;
   sparse.latency.percentiles_valid = false;
   sparse.latency.wire_samples = 0;
   sparse.latency.wire_mean = std::nullopt;
@@ -1281,16 +1405,18 @@ TEST(Report, IncompleteNotRenderedAsComplete) {
   sparse.delivery.wire_delivery_ratio = std::nullopt;
   sparse.delivery.offered_loss_ratio = std::nullopt;
   sparse.delivery.delivery_ratio = std::nullopt;
+  sparse.delivery.ordered_delivery_ratio = std::nullopt;
   sparse.buffer.occupancy_mean_packets = std::nullopt;
   std::string sparse_table;
   std::string sparse_csv;
   EXPECT_NO_THROW(sparse_table = render_report_table(sparse));
   EXPECT_NO_THROW(sparse_csv = render_report_csv(sparse));
   EXPECT_NE(sparse_table.find("NOT A VALID COMPLETE RESULT"), std::string::npos);
-  EXPECT_NE(sparse_table.find("wire: samples=0 mean=null p50=null"), std::string::npos);
+  EXPECT_NE(sparse_table.find("wire: samples=0 mean=n/a p50=n/a"), std::string::npos);
+  check_table_shape(sparse_table);
   const CsvTable sparse_table_csv = parse_csv(sparse_csv);
-  EXPECT_EQ(sparse_table_csv.header.size(), 76u);
-  EXPECT_EQ(sparse_table_csv.row.size(), 76u);
+  EXPECT_EQ(sparse_table_csv.header.size(), 79u);
+  EXPECT_EQ(sparse_table_csv.row.size(), 79u);
   EXPECT_EQ(csv_value(sparse_table_csv.header, sparse_table_csv.row, "percentiles_valid"),
             "false");
 }
@@ -1423,11 +1549,6 @@ TEST(Report, ValidationRejectsRawAndBufferInconsistencies) {
 
   m = buffered;
   m.latency.percentiles_valid = false;
-  expect_failure(m, "latency.percentiles_valid != completeness.percentiles_valid");
-
-  m = buffered;
-  m.latency.percentiles_valid = false;
-  m.completeness.percentiles_valid = false;
   expect_failure(m, "invalid percentiles require null mean and percentile fields");
 
   m = buffered;
@@ -1490,7 +1611,7 @@ TEST(Report, ValidationRejectsRawAndBufferInconsistencies) {
   m = buffered;
   m.receiver.unique_arrivals = 10001;  // > offered
   m.receiver.valid_datagrams = 10016;
-  m.receiver.datagrams_total = 10028;
+  m.receiver.datagrams_total = 10026;
   expect_failure(m, "receiver.unique_arrivals > traffic.offered");
 
   m = buffered;
@@ -1501,48 +1622,49 @@ TEST(Report, ValidationRejectsRawAndBufferInconsistencies) {
 
 // ------------------------- Schema/validation extensions ----------------------
 
-TEST(Report, EnvironmentAndSchemaExtensions) {
+TEST(Report, SchemaV1Strictness) {
+  // never-seen-red
   Report r = make_buffered_report();
-  r.environment.os = "testos";
-  r.environment.kernel = "6.9.0-test";
-  r.environment.arch = "aarch64";
-  r.environment.logical_cpus = 8;
-  r.environment.compiler = "gcc 13.2";
-  r.environment.build_type = "Release";
-  r.environment.sanitizers = "address,undefined";
   const std::vector<std::string> failures = validate_report(r);
   ASSERT_TRUE(failures.empty()) << join_failures(failures);
 
   const std::string json = serialize_report_json(r);
-  EXPECT_NE(json.find("\"os\": \"testos\""), std::string::npos);
-  EXPECT_NE(json.find("\"logical_cpus\": 8"), std::string::npos);
-  EXPECT_NE(json.find("\"sanitizers\": \"address,undefined\""), std::string::npos);
-  ReportParseResult parsed = parse_report_json(json);
-  ASSERT_TRUE(parsed.ok) << parsed.error;
-  EXPECT_EQ(parsed.report.environment.os, r.environment.os);
-  EXPECT_EQ(parsed.report.environment.kernel, r.environment.kernel);
-  EXPECT_EQ(parsed.report.environment.arch, r.environment.arch);
-  EXPECT_EQ(parsed.report.environment.logical_cpus, 8u);
-  EXPECT_EQ(parsed.report.environment.compiler, r.environment.compiler);
-  EXPECT_EQ(parsed.report.environment.build_type, r.environment.build_type);
-  EXPECT_EQ(parsed.report.environment.sanitizers, r.environment.sanitizers);
+  EXPECT_EQ(json.find("\"environment\""), std::string::npos);
+  EXPECT_EQ(json.find("\"invalid_session\""), std::string::npos);
+  EXPECT_EQ(json.find("\"completeness\": {\n    \"all_offers_resolved\"") ==
+                std::string::npos,
+            false);
+  EXPECT_EQ(json.find("percentiles_valid"), json.rfind("percentiles_valid"));
 
-  // Empty environment strings are structurally parseable but fail validation.
-  Report empty = make_buffered_report();
-  empty.environment.os = "";
-  const std::string empty_json = serialize_report_json(empty);
-  ReportParseResult parsed_empty = parse_report_json(empty_json);
-  ASSERT_TRUE(parsed_empty.ok) << parsed_empty.error;
-  EXPECT_TRUE(has_failure(validate_report(parsed_empty.report), "environment: os"));
-  EXPECT_FALSE(report_is_complete_and_consistent(parsed_empty.report));
+  // Removed fields are unknown keys and rejected by the strict parser.
+  const std::string with_environment = "{\"environment\": {}," + json.substr(1);
+  ReportParseResult parsed = parse_report_json(with_environment);
+  EXPECT_FALSE(parsed.ok);
+  EXPECT_NE(parsed.error.find("environment"), std::string::npos) << parsed.error;
 
-  Report zero_cpus = make_buffered_report();
-  zero_cpus.environment.logical_cpus = 0;
-  EXPECT_TRUE(has_failure(validate_report(zero_cpus), "environment: logical_cpus"));
+  // New reorder-plan and delivery-order invariants are recomputed by the validator.
+  Report m = r;
+  m.traffic.planned_reorder_eligible_pairs = 5001;  // > offered / 2
+  EXPECT_TRUE(has_failure(validate_report(m),
+                          "traffic.planned_reorder_eligible_pairs"));
 
-  Report reorder = make_buffered_report();
-  reorder.traffic.planned_reorder_pairs = 5001;  // > offered / 2
-  EXPECT_TRUE(has_failure(validate_report(reorder), "traffic.planned_reorder_pairs"));
+  m = r;
+  m.traffic.planned_reorder_eligible_pairs = 40;
+  m.traffic.planned_reorder_pairs = 41;
+  EXPECT_TRUE(has_failure(validate_report(m), "traffic.planned_reorder_pairs"));
+
+  m = r;
+  m.delivery.delivered_out_of_order = m.delivery.delivered + 1;
+  EXPECT_TRUE(has_failure(validate_report(m), "delivery.delivered_out_of_order"));
+
+  m = r;
+  m.delivery.ordered_delivery_ratio = 0.5;
+  EXPECT_TRUE(has_failure(validate_report(m), "delivery.ordered_delivery_ratio"));
+
+  // Residual occupancy makes the mean unavailable.
+  m = r;
+  m.buffer.occupancy_end_packets = 1;
+  EXPECT_TRUE(has_failure(validate_report(m), "buffer.occupancy_mean_packets"));
 }
 
 TEST(Report, ValidationNewInvariants) {
@@ -1710,7 +1832,6 @@ TEST(Report, ValidationNewInvariants) {
   // Invalid percentiles require all fields null, including max.
   m = buffered;
   m.latency.percentiles_valid = false;
-  m.completeness.percentiles_valid = false;
   m.latency.wire_mean = std::nullopt;
   m.latency.wire_p50 = std::nullopt;
   m.latency.wire_p95 = std::nullopt;
@@ -1722,14 +1843,104 @@ TEST(Report, ValidationNewInvariants) {
   m.latency.delivery_max = std::nullopt;
   expect_failure(m, "invalid percentiles require null mean and percentile fields");
 
-  // Buffer admitted identity and invalid_session accounting.
+  // Buffer admitted identity and receiver datagram accounting.
   m = buffered;
   m.buffer.admitted = 9893;  // != unique_arrivals - admission_drops
   expect_failure(m, "buffer.admitted");
 
   m = buffered;
-  m.receiver.invalid_session = 3;  // datagrams_total no longer balances
+  m.receiver.foreign_session += 1;  // datagrams_total no longer balances
   expect_failure(m, "datagrams_total");
+}
+
+TEST(Report, ParserLimitsUtf8AndDecimalGrammar) {
+  // never-seen-red
+  const std::string json = serialize_report_json(make_buffered_report());
+
+  auto expect_parse_error = [](const std::string& input, const std::string& needle) {
+    const ReportParseResult parsed = parse_report_json(input);
+    EXPECT_FALSE(parsed.ok);
+    EXPECT_NE(parsed.error.find(needle), std::string::npos) << parsed.error;
+  };
+
+  // Input size (1 MiB), BOM, and strict UTF-8.
+  expect_parse_error(std::string(1024 * 1024 + 1, ' '), "1 MiB");
+  expect_parse_error("\xEF\xBB\xBF" + json, "BOM");
+  expect_parse_error(std::string("{\"a\":\"") + "\xE0\x80\x80" + "\"}", "overlong");
+  expect_parse_error(std::string("{\"a\":\"") + "\xED\xA0\x80" + "\"}", "surrogate");
+  expect_parse_error(std::string("{\"a\":\"") + "\xF4\x90\x80\x80" + "\"}", "out of range");
+  expect_parse_error(std::string("{\"a\":\"") + "\xE2\x82", "truncated");
+  expect_parse_error(std::string("{\"a\":\"") + "\xC2\x20" + "\"}", "continuation");
+
+  // Duplicate keys are detected after escape decoding.
+  expect_parse_error("{\"a\":1,\"\\u0061\":2}", "duplicate key");
+  // Nesting, string, number, object-member, and array-element limits.
+  expect_parse_error(std::string(70, '[') + std::string(70, ']'), "nesting");
+  expect_parse_error(std::string("{\"") + std::string(4097, 'a') + "\":0}",
+                     "4096");
+  expect_parse_error(std::string("{\"a\":") + std::string(65, '1') + "}", "64 bytes");
+  {
+    std::string members = "{";
+    for (int i = 0; i < 33; ++i) {
+      if (i != 0) {
+        members += ",";
+      }
+      members += "\"k" + std::to_string(i) + "\":0";
+    }
+    members += "}";
+    expect_parse_error(members, "32");
+  }
+  {
+    std::string elements = "[";
+    for (int i = 0; i < 65; ++i) {
+      if (i != 0) {
+        elements += ",";
+      }
+      elements += "0";
+    }
+    elements += "]";
+    expect_parse_error(elements, "64");
+  }
+
+  // Six-decimal fields accept exact multiples of 0.000001 written as any valid JSON
+  // number; higher precision, negative values, and overflow are rejected.
+  const std::string ratio_anchor = "\"delivery_ratio\": 0.985000";
+  ASSERT_NE(json.find(ratio_anchor), std::string::npos);
+  struct DecimalCase {
+    const char* lexeme;
+    double expected;
+  };
+  const DecimalCase accepted[] = {
+      {"0", 0.0},       {"0.0", 0.0},      {"0.985", 0.985},
+      {"0.9850", 0.985}, {"9.85e-1", 0.985}, {"98.5e-2", 0.985},
+      {"985000e-6", 0.985}, {"9.5e-1", 0.95}, {"98.5000000e-2", 0.985},
+  };
+  for (const DecimalCase& test_case : accepted) {
+    SCOPED_TRACE(test_case.lexeme);
+    const std::string mutated =
+        replace_first(json, ratio_anchor,
+                      std::string("\"delivery_ratio\": ") + test_case.lexeme);
+    ReportParseResult parsed = parse_report_json(mutated);
+    ASSERT_TRUE(parsed.ok) << parsed.error;
+    ASSERT_TRUE(parsed.report.delivery.delivery_ratio.has_value());
+    EXPECT_DOUBLE_EQ(*parsed.report.delivery.delivery_ratio, test_case.expected);
+  }
+  const char* const rejected[] = {
+      "0.9850001", "-0.985", "1e999", "1.0000005", "0.0000001", "9.8500001e-1",
+      "0.9850000000000000000000000000000000000000000000000000000000000000000000001"};
+  for (const char* lexeme : rejected) {
+    SCOPED_TRACE(lexeme);
+    const std::string mutated =
+        replace_first(json, ratio_anchor, std::string("\"delivery_ratio\": ") + lexeme);
+    const ReportParseResult parsed = parse_report_json(mutated);
+    EXPECT_FALSE(parsed.ok) << lexeme;
+    EXPECT_FALSE(parsed.error.empty());
+  }
+  // Integer fields stay strict integer tokens (no fraction or exponent).
+  expect_parse_error(replace_first(json, "\"offered\": 10000", "\"offered\": 1e4"),
+                     "integer");
+  expect_parse_error(replace_first(json, "\"offered\": 10000", "\"offered\": 10000.0"),
+                     "integer");
 }
 
 TEST(Report, FormatFixed6Usage) {
@@ -1750,8 +1961,10 @@ TEST(Report, FormatFixed6Usage) {
   EXPECT_NE(json.find("\"wire_mean\": 1.234568,"), std::string::npos);
   const CsvTable table = parse_csv(render_report_csv(r));
   EXPECT_EQ(csv_value(table.header, table.row, "wire_mean_ns"), "1.234568");
+  // Human tables render latency as milliseconds with 3 decimals.
+  r.latency.wire_mean = 1234567.5;
   const std::string rendered = render_report_table(r);
-  EXPECT_NE(rendered.find("mean=1.234568 "), std::string::npos);
+  EXPECT_NE(rendered.find("mean=1.235 "), std::string::npos);
 
   // -0.0 is normalized to 0.000000 in JSON/CSV/table output.
   r = make_buffered_report();

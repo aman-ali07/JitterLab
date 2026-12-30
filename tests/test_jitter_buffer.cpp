@@ -162,9 +162,13 @@ TEST(JitterBuffer, LatePacketRejected) {
   EXPECT_EQ(stats.late_dropped, 3u);
   EXPECT_EQ(stats.overflow_dropped, 0u);
   EXPECT_EQ(stats.expired_missing, 1u);
+  // never-seen-red: occupancy mean interval froze at the first emptying release
+  // (t=1100), not at the later refill delivery at 2,001,100.
   EXPECT_EQ(stats.occupancy_peak_packets, 1u);
+  EXPECT_EQ(stats.occupancy_integral_packet_ns, 100u);
+  EXPECT_EQ(stats.first_active_ns, 1000u);
   EXPECT_EQ(stats.occupancy_end_packets, 0u);
-  EXPECT_EQ(stats.last_active_ns, 2'001'100u);
+  EXPECT_EQ(stats.last_active_ns, 1100u);
 }
 
 TEST(JitterBuffer, OverflowDropsArrival) {
@@ -357,6 +361,8 @@ TEST(JitterBuffer, GiantGapNoPerSequenceLoop) {
   const std::uint64_t slot_ns = 1'000'000;
   const std::uint64_t far_deadline = base + 1'000'000'000ULL * slot_ns;
 
+  // never-seen-red: without a known end, idle advance is bounded by the observed
+  // frontier (only seq 0 was observed), so no trailing missing sequences are invented.
   {
     JitterBuffer buffer(config);
     std::vector<BufferEvent> out;
@@ -367,14 +373,36 @@ TEST(JitterBuffer, GiantGapNoPerSequenceLoop) {
 
     out.clear();
     buffer.advance(far_deadline, out);
+    EXPECT_TRUE(out.empty());
+    EXPECT_EQ(buffer.stats().expired_missing, 0u);
+    EXPECT_EQ(buffer.next_seq(), 1u);
+    EXPECT_TRUE(buffer.empty());
+  }
+
+  // With a known end, a giant missing gap still expires as one closed-form batch.
+  {
+    BufferConfig known_config = config;
+    known_config.known_end_sequence_exclusive = 1'000'000'001u;
+    JitterBuffer buffer(known_config);
+    std::vector<BufferEvent> out;
+    buffer.insert(0, 1000, 1, out);
+    buffer.advance(base, out);
+    ASSERT_EQ(out.size(), 1u);
+    ExpectEvent(out[0], BufferEventKind::kDelivered, 0, 1, base, 1);
+
+    out.clear();
+    buffer.advance(far_deadline, out);
     ASSERT_EQ(out.size(), 1u);
     // Missing heads 1..1,000,000,000 expire as one closed-form batch.
-    ExpectEvent(out[0], BufferEventKind::kExpiredMissing, 1, 0, far_deadline, 1'000'000'000ULL);
+    ExpectEvent(out[0], BufferEventKind::kExpiredMissing, 1, 0, far_deadline,
+                1'000'000'000ULL);
     EXPECT_EQ(buffer.stats().expired_missing, 1'000'000'000ULL);
     EXPECT_EQ(buffer.next_seq(), 1'000'000'001u);
     EXPECT_TRUE(buffer.empty());
   }
 
+  // never-seen-red: a far observed sequence sets the frontier, so the gap before it
+  // still expires in one batch and no trailing sequences past it are invented.
   {
     JitterBuffer buffer(config);
     std::vector<BufferEvent> out;
@@ -458,7 +486,9 @@ TEST(JitterBuffer, InvalidConfigAndDeadlineFormula) {
   EXPECT_NO_THROW(buffer_deadline_ns(0, 0, 100000, 0));
 }
 
-TEST(JitterBuffer, ArrivalAtExactDeadlineIsOnTime) {
+TEST(JitterBuffer, ArrivalAtExactDeadlineIsLate) {
+  // never-seen-red: deadlines are processed before arrivals at equal timestamps, so an
+  // arrival at t_recv == its deadline is late, never admitted.
   const BufferConfig config{100, 1000, 8};
   JitterBuffer buffer(config);
   std::vector<BufferEvent> out;
@@ -470,14 +500,15 @@ TEST(JitterBuffer, ArrivalAtExactDeadlineIsOnTime) {
   ExpectEvent(out[0], BufferEventKind::kDelivered, 0, 0, 100, 1);
   EXPECT_EQ(buffer.next_seq(), 1u);
 
-  // seq 1 arrives exactly at its own deadline (100 + 1,000,000); it must be admitted
-  // before expiry/release at that instant, and the gap must not be expired first.
+  // seq 1 arrives exactly at its own deadline (100 + 1,000,000): deadline processing
+  // expires the missing head first, then the arrival is late.
   out.clear();
   buffer.insert(1, 1'000'100, 1, out);
-  ASSERT_EQ(out.size(), 1u);
-  ExpectEvent(out[0], BufferEventKind::kDelivered, 1, 1, 1'000'100, 1);
-  EXPECT_EQ(buffer.stats().late_dropped, 0u);
-  EXPECT_EQ(buffer.stats().expired_missing, 0u);
+  ASSERT_EQ(out.size(), 2u);
+  ExpectEvent(out[0], BufferEventKind::kExpiredMissing, 1, 0, 1'000'100, 1);
+  ExpectEvent(out[1], BufferEventKind::kLateDropped, 1, 1, 1'000'100, 1);
+  EXPECT_EQ(buffer.stats().late_dropped, 1u);
+  EXPECT_EQ(buffer.stats().expired_missing, 1u);
   EXPECT_EQ(buffer.next_seq(), 2u);
 
   out.clear();
@@ -487,42 +518,88 @@ TEST(JitterBuffer, ArrivalAtExactDeadlineIsOnTime) {
 
   const BufferStats& stats = buffer.stats();
   EXPECT_EQ(stats.admitted, 3u);
-  EXPECT_EQ(stats.delivered, 3u);
-  EXPECT_EQ(stats.late_dropped, 0u);
-  EXPECT_EQ(stats.expired_missing, 0u);
+  EXPECT_EQ(stats.delivered, 2u);
+  EXPECT_EQ(stats.late_dropped, 1u);
+  EXPECT_EQ(stats.expired_missing, 1u);
   EXPECT_TRUE(buffer.empty());
 }
 
-TEST(JitterBuffer, ArrivalAtExactAnchorReleaseParticipatesInAnchor) {
+TEST(JitterBuffer, AheadArrivalAtExactDeadlineIsLate) {
+  // never-seen-red: an ahead arrival exactly at its own deadline is rejected even when
+  // it is beyond the current observed frontier (which cannot expire it first).
   const BufferConfig config{100, 1000, 8};
   JitterBuffer buffer(config);
   std::vector<BufferEvent> out;
 
-  buffer.insert(10, 0, 10, out);
-  EXPECT_FALSE(buffer.anchored());
-  EXPECT_TRUE(out.empty());
-
-  // Arrival exactly at the anchor release time (0 + 100) must join pending before the
-  // anchor is chosen, so the lower sequence becomes the anchor and seq 10 stays held.
-  buffer.insert(9, 100, 9, out);
+  buffer.insert(0, 0, 0, out);
+  buffer.advance(100, out);
   ASSERT_EQ(out.size(), 1u);
-  ExpectEvent(out[0], BufferEventKind::kDelivered, 9, 9, 100, 1);
-  EXPECT_TRUE(buffer.anchored());
-  EXPECT_EQ(buffer.anchor_seq(), 9u);
-  EXPECT_EQ(buffer.next_seq(), 10u);
-  EXPECT_EQ(buffer.anchor_time_ns(), 0u);
+  ExpectEvent(out[0], BufferEventKind::kDelivered, 0, 0, 100, 1);
 
+  // deadline(5) = 100 + 5,000,000 = 5,000,100.
   out.clear();
-  buffer.advance(1'000'100, out);
+  buffer.insert(5, 5'000'100, 5, out);
   ASSERT_EQ(out.size(), 1u);
-  ExpectEvent(out[0], BufferEventKind::kDelivered, 10, 10, 1'000'100, 1);
-
-  const BufferStats& stats = buffer.stats();
-  EXPECT_EQ(stats.admitted, 2u);
-  EXPECT_EQ(stats.delivered, 2u);
-  EXPECT_EQ(stats.late_dropped, 0u);
-  EXPECT_EQ(stats.expired_missing, 0u);
+  ExpectEvent(out[0], BufferEventKind::kLateDropped, 5, 5, 5'000'100, 1);
+  EXPECT_EQ(buffer.stats().expired_missing, 0u);
+  EXPECT_EQ(buffer.stats().late_dropped, 1u);
+  EXPECT_EQ(buffer.next_seq(), 1u);
   EXPECT_TRUE(buffer.empty());
+}
+
+TEST(JitterBuffer, ArrivalAtExactAnchorReleaseExcludedFromAnchor) {
+  // never-seen-red: initial playout window is half-open [first_arrival, release).
+  // An arrival exactly at the release instant is not part of anchor selection.
+  const BufferConfig config{100, 1000, 8};
+  {
+    JitterBuffer buffer(config);
+    std::vector<BufferEvent> out;
+
+    buffer.insert(10, 0, 10, out);
+    EXPECT_FALSE(buffer.anchored());
+    EXPECT_TRUE(out.empty());
+
+    // Arrival exactly at the anchor release time (0 + 100): advance anchors on seq 10
+    // and delivers it first; lower seq 9 is then late and cannot become the anchor.
+    buffer.insert(9, 100, 9, out);
+    ASSERT_EQ(out.size(), 2u);
+    ExpectEvent(out[0], BufferEventKind::kDelivered, 10, 10, 100, 1);
+    ExpectEvent(out[1], BufferEventKind::kLateDropped, 9, 9, 100, 1);
+    EXPECT_TRUE(buffer.anchored());
+    EXPECT_EQ(buffer.anchor_seq(), 10u);
+    EXPECT_EQ(buffer.next_seq(), 11u);
+    EXPECT_EQ(buffer.anchor_time_ns(), 0u);
+
+    const BufferStats& stats = buffer.stats();
+    EXPECT_EQ(stats.admitted, 2u);
+    EXPECT_EQ(stats.delivered, 1u);
+    EXPECT_EQ(stats.late_dropped, 1u);
+    EXPECT_EQ(stats.expired_missing, 0u);
+    EXPECT_TRUE(buffer.empty());
+  }
+  {
+    JitterBuffer buffer(config);
+    std::vector<BufferEvent> out;
+
+    buffer.insert(10, 0, 10, out);
+    // Ahead arrival at the release instant is excluded from anchor selection but is
+    // still admitted relative to the existing anchor.
+    buffer.insert(12, 100, 12, out);
+    ASSERT_EQ(out.size(), 1u);
+    ExpectEvent(out[0], BufferEventKind::kDelivered, 10, 10, 100, 1);
+    EXPECT_EQ(buffer.anchor_seq(), 10u);
+    EXPECT_EQ(buffer.next_seq(), 11u);
+    EXPECT_TRUE(buffer.anchored());
+
+    out.clear();
+    buffer.advance(2'000'100, out);
+    ASSERT_EQ(out.size(), 2u);
+    // Seq 11 was never observed and lies inside the frontier set by seq 12.
+    ExpectEvent(out[0], BufferEventKind::kExpiredMissing, 11, 0, 1'000'100, 1);
+    ExpectEvent(out[1], BufferEventKind::kDelivered, 12, 12, 2'000'100, 1);
+    EXPECT_EQ(buffer.stats().late_dropped, 0u);
+    EXPECT_TRUE(buffer.empty());
+  }
 }
 
 TEST(JitterBuffer, UnanchoredArrivalAfterReleaseCannotJoinAnchor) {
@@ -535,16 +612,17 @@ TEST(JitterBuffer, UnanchoredArrivalAfterReleaseCannotJoinAnchor) {
   EXPECT_FALSE(buffer.anchored());
   EXPECT_TRUE(out.empty());
 
-  // Arrives strictly after anchor release (100) and after its own deadline (50,100).
-  // It must not join anchor selection or be delivered at a deadline preceding arrival.
+  // never-seen-red: arrives strictly after anchor release (100) and after its own
+  // deadline (50,100). It must not join anchor selection or be delivered at a deadline
+  // preceding arrival, and because it is rejected the observed frontier stays at 0,
+  // so the missing gap 1..4 is not invented.
   buffer.insert(5, 60'000, 105, out);
-  ASSERT_EQ(out.size(), 3u);
+  ASSERT_EQ(out.size(), 2u);
   ExpectEvent(out[0], BufferEventKind::kDelivered, 0, 100, 100, 1);
-  ExpectEvent(out[1], BufferEventKind::kExpiredMissing, 1, 0, 50'100, 5);
-  ExpectEvent(out[2], BufferEventKind::kLateDropped, 5, 105, 60'000, 1);
+  ExpectEvent(out[1], BufferEventKind::kLateDropped, 5, 105, 60'000, 1);
   EXPECT_TRUE(buffer.anchored());
   EXPECT_EQ(buffer.anchor_seq(), 0u);
-  EXPECT_EQ(buffer.next_seq(), 6u);
+  EXPECT_EQ(buffer.next_seq(), 1u);
   EXPECT_TRUE(buffer.empty());
 
   const BufferStats& stats = buffer.stats();
@@ -552,11 +630,91 @@ TEST(JitterBuffer, UnanchoredArrivalAfterReleaseCannotJoinAnchor) {
   EXPECT_EQ(stats.delivered, 1u);
   EXPECT_EQ(stats.late_dropped, 1u);
   EXPECT_EQ(stats.overflow_dropped, 0u);
-  EXPECT_EQ(stats.expired_missing, 5u);
+  EXPECT_EQ(stats.expired_missing, 0u);
   EXPECT_EQ(stats.occupancy_end_packets, 0u);
   EXPECT_EQ(stats.admitted, stats.delivered + stats.late_dropped +
                                stats.overflow_dropped +
                                stats.occupancy_end_packets);
+  // First emptying release froze the mean interval at t=100.
+  EXPECT_EQ(stats.first_active_ns, 0u);
+  EXPECT_EQ(stats.last_active_ns, 100u);
+}
+
+TEST(JitterBuffer, OccupancyFirstIntervalFrozenAfterEmpty) {
+  // never-seen-red: occupancy mean interval runs from first admission to the first
+  // emptying release; later refills update peak/current/end but not integral/first/last.
+  const BufferConfig config{100, 1000, 8};
+  JitterBuffer buffer(config);
+  std::vector<BufferEvent> out;
+
+  buffer.insert(0, 0, 0, out);
+  buffer.advance(100, out);
+  ASSERT_EQ(out.size(), 1u);
+  ExpectEvent(out[0], BufferEventKind::kDelivered, 0, 0, 100, 1);
+
+  const BufferStats& stats = buffer.stats();
+  EXPECT_TRUE(stats.has_active_interval);
+  EXPECT_EQ(stats.first_active_ns, 0u);
+  EXPECT_EQ(stats.last_active_ns, 100u);
+  EXPECT_EQ(stats.occupancy_integral_packet_ns, 100u);
+  EXPECT_EQ(stats.occupancy_peak_packets, 1u);
+  EXPECT_EQ(stats.occupancy_end_packets, 0u);
+
+  // Refill with the next two sequences after the buffer emptied.
+  out.clear();
+  buffer.insert(1, 200, 1, out);
+  buffer.insert(2, 300, 2, out);
+  EXPECT_TRUE(out.empty());
+  EXPECT_EQ(stats.occupancy_peak_packets, 2u);
+  EXPECT_EQ(stats.occupancy_end_packets, 2u);
+
+  out.clear();
+  buffer.advance(2'000'100, out);
+  ASSERT_EQ(out.size(), 2u);
+  ExpectEvent(out[0], BufferEventKind::kDelivered, 1, 1, 1'000'100, 1);
+  ExpectEvent(out[1], BufferEventKind::kDelivered, 2, 2, 2'000'100, 1);
+
+  // Frozen mean interval: integral, first, and last did not change after refill.
+  EXPECT_EQ(stats.occupancy_integral_packet_ns, 100u);
+  EXPECT_EQ(stats.first_active_ns, 0u);
+  EXPECT_EQ(stats.last_active_ns, 100u);
+  EXPECT_EQ(stats.occupancy_peak_packets, 2u);
+  EXPECT_EQ(stats.occupancy_end_packets, 0u);
+  EXPECT_TRUE(buffer.empty());
+}
+
+TEST(JitterBuffer, RejectedPreAnchorArrivalsDoNotCorruptPending) {
+  // never-seen-red: rejected arrivals before anchoring leave pending untouched.
+  const BufferConfig config{100, 1000, 2};
+  JitterBuffer buffer(config);
+  std::vector<BufferEvent> out;
+
+  buffer.insert(0, 0, 0, out);
+  EXPECT_FALSE(buffer.anchored());
+  // Duplicate pending sequence is rejected.
+  buffer.insert(0, 10, 99, out);
+  ASSERT_EQ(out.size(), 1u);
+  ExpectEvent(out[0], BufferEventKind::kLateDropped, 0, 99, 10, 1);
+  // Second unique pending packet fills capacity.
+  buffer.insert(1, 20, 1, out);
+  EXPECT_EQ(out.size(), 1u);
+  // Third unique packet overflows and is rejected.
+  buffer.insert(2, 30, 2, out);
+  ASSERT_EQ(out.size(), 2u);
+  ExpectEvent(out[1], BufferEventKind::kOverflowDropped, 2, 2, 30, 1);
+  EXPECT_FALSE(buffer.anchored());
+  EXPECT_EQ(buffer.stats().occupancy_end_packets, 2u);
+
+  out.clear();
+  buffer.advance(100, out);
+  ASSERT_EQ(out.size(), 1u);
+  ExpectEvent(out[0], BufferEventKind::kDelivered, 0, 0, 100, 1);
+  EXPECT_TRUE(buffer.anchored());
+  EXPECT_EQ(buffer.anchor_seq(), 0u);
+  EXPECT_EQ(buffer.next_seq(), 1u);
+  EXPECT_EQ(buffer.stats().admitted, 4u);
+  EXPECT_EQ(buffer.stats().late_dropped, 1u);
+  EXPECT_EQ(buffer.stats().overflow_dropped, 1u);
 }
 
 TEST(JitterBuffer, KnownEndCapsAdvanceExpiry) {

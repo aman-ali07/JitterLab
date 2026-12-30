@@ -9,6 +9,7 @@
 
 #include "jitterlab/jitter_buffer.hpp"
 #include "jitterlab/metrics.hpp"
+#include "jitterlab/protocol.hpp"
 #include "jitterlab/report.hpp"
 #include "jitterlab/runtime.hpp"
 
@@ -53,18 +54,14 @@ const std::atomic<bool> kNeverStop{false};
 }  // namespace
 
 struct Collector {
-  Collector(const ReportConfig& config, ErrorSlot* errors, std::atomic<bool>* stop)
-      : config(config), errors(errors), stop(stop), queue(kStatsQueueCapacity) {}
+  Collector(const ReportConfig& config, RunControl* control)
+      : config(config), control(control), queue(kStatsQueueCapacity) {}
 
   void mark_overflow() {
     const bool first = !overflow.exchange(true);
-    if (first) {
-      if (errors != nullptr) {
-        errors->set("collector", kStatsOverflowMessage);
-      }
-      if (stop != nullptr) {
-        stop->store(true);
-      }
+    if (first && control != nullptr) {
+      control->errors().set("collector", kStatsOverflowMessage);
+      control->request_stop();
     }
   }
 
@@ -74,6 +71,21 @@ struct Collector {
     }
     mark_overflow();
     return false;
+  }
+
+  // Delivery order for the report: raw deliveries follow unique arrival order; buffered
+  // deliveries are processed in the buffer's delivery order.
+  void observe_delivery(std::uint32_t sequence) {
+    if (!have_highest_delivered) {
+      have_highest_delivered = true;
+      highest_delivered = sequence;
+      return;
+    }
+    if (seq_before(sequence, highest_delivered)) {
+      ++delivered_out_of_order;
+    } else if (seq_after(sequence, highest_delivered)) {
+      highest_delivered = sequence;
+    }
   }
 
   void process_event(const StatsEvent& event) {
@@ -97,11 +109,13 @@ struct Collector {
           }
         }
         if (!buffered) {
+          observe_delivery(event.sequence);
           ++delivered_count;
         }
         break;
       }
       case StatsEventKind::kDelivery: {
+        observe_delivery(event.sequence);
         ++delivered_count;
         if (event.valid_latency && event.rx_ns >= event.tx_ns) {
           const std::uint64_t latency = event.rx_ns - event.tx_ns;
@@ -133,14 +147,15 @@ struct Collector {
   }
 
   void record_failure(const char* message) {
+    const char* text = message == nullptr ? "unknown exception" : message;
     try {
-      if (errors != nullptr) {
-        errors->set("collector", message == nullptr ? "unknown exception" : message);
+      if (control != nullptr) {
+        control->errors().set("collector", text);
+        control->set_terminal_cause(TerminalCause::kRuntimeError,
+                                    std::string("collector: ") + text);
+        control->request_stop();
       }
     } catch (...) {
-    }
-    if (stop != nullptr) {
-      stop->store(true);
     }
   }
 
@@ -215,6 +230,7 @@ struct Collector {
     report.traffic.offered = sender.offered;
     report.traffic.planned_loss_drops = sender.planned_loss_drops;
     report.traffic.planned_burst_drops = sender.planned_burst_drops;
+    report.traffic.planned_reorder_eligible_pairs = sender.planned_reorder_eligible_pairs;
     report.traffic.planned_reorder_pairs = sender.planned_reorder_pairs;
     report.traffic.send_attempts = sender.send_attempts;
     report.traffic.sent_ok = sender.sent_ok;
@@ -228,7 +244,6 @@ struct Collector {
     report.receiver.invalid_magic = receiver.invalid_magic;
     report.receiver.invalid_version = receiver.invalid_version;
     report.receiver.invalid_flags = receiver.invalid_flags;
-    report.receiver.invalid_session = receiver.invalid_session;
     report.receiver.invalid_oversized = receiver.invalid_oversized;
     report.receiver.invalid_payload_size = receiver.invalid_payload_size;
     report.receiver.foreign_session = receiver.foreign_session;
@@ -255,6 +270,10 @@ struct Collector {
       report.delivery.buffer_overflow_dropped = 0;
       report.delivery.admission_drops = 0;
     }
+    report.delivery.delivered_out_of_order = delivered_out_of_order;
+    report.delivery.ordered_delivery_ratio =
+        delivered == 0 ? std::nullopt
+                       : safe_ratio(delivered - delivered_out_of_order, delivered);
     report.delivery.wire_loss_ratio = safe_ratio(report.delivery.lost, sender.sent_ok);
     report.delivery.wire_delivery_ratio = safe_ratio(unique, sender.sent_ok);
     const std::uint64_t offered_loss_numerator =
@@ -281,6 +300,11 @@ struct Collector {
       report.latency.delivery_p99 = delivery_summary.p99_ns;
       report.latency.delivery_max = delivery_summary.max_ns;
     } else {
+      report.latency.wire_mean.reset();
+      report.latency.wire_p50.reset();
+      report.latency.wire_p95.reset();
+      report.latency.wire_p99.reset();
+      report.latency.wire_max.reset();
       report.latency.delivery_mean.reset();
       report.latency.delivery_p50.reset();
       report.latency.delivery_p95.reset();
@@ -311,7 +335,8 @@ struct Collector {
       report.buffer.expired_missing = buffer.expired_missing;
       report.buffer.occupancy_peak_packets = buffer.occupancy_peak_packets;
       report.buffer.occupancy_end_packets = buffer.occupancy_end_packets;
-      if (buffer.has_active_interval && buffer.last_active_ns >= buffer.first_active_ns) {
+      if (buffer.has_active_interval && buffer.occupancy_end_packets == 0 &&
+          buffer.last_active_ns > buffer.first_active_ns) {
         report.buffer.occupancy_mean_packets =
             mean_occupancy(buffer.occupancy_integral_packet_ns,
                            buffer.last_active_ns - buffer.first_active_ns);
@@ -334,7 +359,6 @@ struct Collector {
 
     report.completeness.all_offers_resolved = all_offers_resolved;
     report.completeness.stats_queue_overflow = overflow.load();
-    report.completeness.percentiles_valid = percentiles_valid;
 
     const bool not_completed_reason = report.completeness.stats_queue_overflow ||
                                       !all_offers_resolved || !percentiles_valid;
@@ -379,8 +403,7 @@ struct Collector {
   }
 
   ReportConfig config;
-  ErrorSlot* errors = nullptr;
-  std::atomic<bool>* stop = nullptr;
+  RunControl* control = nullptr;
   std::atomic<bool> overflow{false};
   BoundedQueue<StatsEvent> queue;
   std::thread thread;
@@ -390,6 +413,9 @@ struct Collector {
   std::vector<std::uint64_t> delivery_samples;
   JitterEstimator jitter;
   std::uint64_t delivered_count = 0;
+  bool have_highest_delivered = false;
+  std::uint32_t highest_delivered = 0;
+  std::uint64_t delivered_out_of_order = 0;
   std::uint64_t late_events = 0;
   std::uint64_t overflow_events = 0;
   std::uint64_t expired_events = 0;
@@ -405,12 +431,12 @@ struct Collector {
   Report report_;
 };
 
-Collector* collector_create(const ReportConfig& config, ErrorSlot* errors,
-                            std::atomic<bool>* stop, std::string* error) {
+Collector* collector_create(const ReportConfig& config, RunControl* control,
+                            std::string* error) {
   if (error != nullptr) {
     error->clear();
   }
-  auto* collector = new Collector(config, errors, stop);
+  auto* collector = new Collector(config, control);
   collector->buffered = config.playout_delay_ns > 0;
   try {
     collector->thread = std::thread(&Collector::run, collector);

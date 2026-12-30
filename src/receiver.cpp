@@ -40,15 +40,36 @@ struct ReceiveOutcome {
   bool valid_latency = false;
 };
 
+// Tracks delivery order (not arrival order): a delivered sequence behind the highest
+// delivered sequence so far is counted out-of-order.
+struct DeliveryOrderTracker {
+  bool have_highest = false;
+  std::uint32_t highest = 0;
+  std::uint64_t out_of_order = 0;
+
+  void observe(std::uint32_t sequence) {
+    if (!have_highest) {
+      have_highest = true;
+      highest = sequence;
+      return;
+    }
+    if (seq_before(sequence, highest)) {
+      ++out_of_order;
+    } else if (seq_after(sequence, highest)) {
+      highest = sequence;
+    }
+  }
+};
+
 class ReceiverCore {
  public:
   ReceiverCore(std::size_t expected_payload_size, bool has_session_filter,
                std::uint64_t session_filter, bool buffered,
-               std::uint32_t tracker_window = SequenceTracker::kDefaultWindowSize)
+               std::uint32_t expected_count = 0)
       : expected_payload_size_(expected_payload_size),
         has_session_(has_session_filter),
         session_(session_filter),
-        tracker_(tracker_window) {
+        tracker_(SequenceTracker::kDefaultWindowSize, expected_count) {
     summary_.buffered = buffered;
     if (has_session_filter) {
       summary_.has_session = true;
@@ -70,10 +91,10 @@ class ReceiverCore {
       count_invalid(decode_error);
       return false;
     }
-    // validate_packet already rejects zero sessions; guard the latch defensively so a
+    // validate_packet rejects a zero session as foreign; guard the latch defensively so a
     // zero session can never become the accepted id.
     if (header.session_id == 0) {
-      count_invalid(ValidationError::kInvalidSession);
+      ++summary_.foreign_session;
       return false;
     }
     if (!has_session_) {
@@ -127,9 +148,6 @@ class ReceiverCore {
         break;
       case ValidationError::kInvalidFlags:
         ++summary_.invalid_flags;
-        break;
-      case ValidationError::kInvalidSession:
-        ++summary_.invalid_session;
         break;
       case ValidationError::kInvalidOversized:
         ++summary_.invalid_oversized;
@@ -208,7 +226,9 @@ void fill_buffer_summary(const BufferStats& stats, ReceiverSummary* summary) {
   summary->delivered = stats.delivered;
   summary->occupancy_peak_packets = stats.occupancy_peak_packets;
   summary->occupancy_end_packets = stats.occupancy_end_packets;
-  if (stats.has_active_interval && stats.last_active_ns >= stats.first_active_ns) {
+  // Mean occupancy is only meaningful over a complete active interval that emptied.
+  if (stats.has_active_interval && stats.occupancy_end_packets == 0 &&
+      stats.last_active_ns > stats.first_active_ns) {
     summary->occupancy_mean_packets =
         mean_occupancy(stats.occupancy_integral_packet_ns,
                        stats.last_active_ns - stats.first_active_ns);
@@ -269,15 +289,20 @@ struct StandaloneState {
   JitterEstimator wire_jitter;
   std::unique_ptr<JitterBuffer> buffer;
   std::unordered_map<std::uint64_t, TokenInfo> tx_by_token;
+  DeliveryOrderTracker delivery_order;
   std::uint64_t next_token = 1;
 };
 
 void handle_buffer_events(const std::vector<BufferEvent>& events,
                           std::unordered_map<std::uint64_t, TokenInfo>& tx_by_token,
-                          SampleStore* delivery_samples) {
+                          SampleStore* delivery_samples,
+                          DeliveryOrderTracker* delivery_order) {
   for (const BufferEvent& event : events) {
     switch (event.kind) {
       case BufferEventKind::kDelivered: {
+        if (delivery_order != nullptr) {
+          delivery_order->observe(event.sequence);
+        }
         auto it = tx_by_token.find(event.token);
         if (it != tx_by_token.end()) {
           const TokenInfo info = it->second;
@@ -315,6 +340,7 @@ void handle_standalone_unique(StandaloneState& state, const ReceiveOutcome& outc
     if (outcome.valid_latency) {
       state.delivery_samples.add(outcome.rx_ns - outcome.tx_ns);
     }
+    state.delivery_order.observe(outcome.sequence);
     return;
   }
   const std::uint64_t token = state.next_token++;
@@ -322,7 +348,8 @@ void handle_standalone_unique(StandaloneState& state, const ReceiveOutcome& outc
       token, TokenInfo{outcome.tx_ns, outcome.valid_latency});
   std::vector<BufferEvent> events;
   state.buffer->insert(outcome.sequence, outcome.rx_ns, token, events);
-  handle_buffer_events(events, state.tx_by_token, &state.delivery_samples);
+  handle_buffer_events(events, state.tx_by_token, &state.delivery_samples,
+                       &state.delivery_order);
 }
 
 }  // namespace
@@ -365,7 +392,6 @@ ReceiverRun run_receiver(const ReceiverConfig& config, const std::atomic<bool>* 
   bool have_highest_seq = false;
   std::uint32_t highest_observed_seq = 0;
   bool interrupted = false;
-  bool duration_elapsed = false;
   bool runtime_error = false;
   std::string error;
 
@@ -385,7 +411,8 @@ ReceiverRun run_receiver(const ReceiverConfig& config, const std::atomic<bool>* 
       const std::uint64_t release_ns = first_unique_rx_ns + config.playout_delay_ns;
       const std::uint64_t call_now = std::min(now_ns, release_ns);
       state.buffer->advance(call_now, events);
-      handle_buffer_events(events, state.tx_by_token, &state.delivery_samples);
+      handle_buffer_events(events, state.tx_by_token, &state.delivery_samples,
+                           &state.delivery_order);
       return;
     }
     if (!have_highest_seq) {
@@ -401,11 +428,12 @@ ReceiverRun run_receiver(const ReceiverConfig& config, const std::atomic<bool>* 
         static_cast<std::uint64_t>(relative));
     const std::uint64_t call_now = std::min(now_ns, highest_deadline);
     state.buffer->advance(call_now, events);
-    handle_buffer_events(events, state.tx_by_token, &state.delivery_samples);
+    handle_buffer_events(events, state.tx_by_token, &state.delivery_samples,
+                         &state.delivery_order);
   };
 
   for (;;) {
-    if (cancel != nullptr && cancel->load()) {
+    if ((cancel != nullptr && cancel->load())) {
       interrupted = true;
       break;
     }
@@ -417,7 +445,6 @@ ReceiverRun run_receiver(const ReceiverConfig& config, const std::atomic<bool>* 
       const std::uint64_t duration_ns =
           static_cast<std::uint64_t>(*config.duration_s) * 1000000000ULL;
       if (now >= first_valid_ns + duration_ns) {
-        duration_elapsed = true;
         break;
       }
     }
@@ -432,7 +459,7 @@ ReceiverRun run_receiver(const ReceiverConfig& config, const std::atomic<bool>* 
       continue;
     }
     for (;;) {
-      if (cancel != nullptr && cancel->load()) {
+      if ((cancel != nullptr && cancel->load())) {
         interrupted = true;
         break;
       }
@@ -473,22 +500,19 @@ ReceiverRun run_receiver(const ReceiverConfig& config, const std::atomic<bool>* 
     }
   }
 
-  if (buffered && duration_elapsed) {
-    std::vector<BufferEvent> events;
-    if (state.buffer->anchored() && have_highest_seq) {
-      // Flush observed packets and internal gaps only through the highest observed sequence;
-      // no trailing missing sequences are invented after the sender stops.
-      state.buffer->drain_known(
-          static_cast<std::uint32_t>(highest_observed_seq + 1u), state.clock.now_ns(), events);
-      handle_buffer_events(events, state.tx_by_token, &state.delivery_samples);
-    }
-  }
-
+  // Stopping leaves residual occupancy without flush or trailing missing sequences.
   ReceiverSummary summary = state.core.summary_;
   if (buffered) {
     fill_buffer_summary(state.buffer->stats(), &summary);
   } else {
     summary.delivered = summary.unique_arrivals;
+  }
+  summary.delivered_out_of_order = state.delivery_order.out_of_order;
+  if (summary.delivered > 0) {
+    summary.ordered_delivery_ratio =
+        safe_ratio(summary.delivered - summary.delivered_out_of_order, summary.delivered);
+  } else {
+    summary.ordered_delivery_ratio.reset();
   }
   fill_latency_summary(state.wire_samples, state.delivery_samples, &summary);
   summary.wire_jitter_samples = state.wire_jitter.samples();
@@ -512,27 +536,30 @@ namespace internal {
 
 void run_benchmark_receiver(UdpSocket* socket, const ReportConfig& config,
                             std::uint64_t session_id, Collector* collector, RecvQueue* recv_q,
-                            ErrorSlot* errors, std::atomic<bool>* stop,
+                            RunControl* control, std::atomic<bool>* ready,
                             const std::atomic<bool>* graceful_stop, ReceiverSummary* summary) {
   std::unique_ptr<ReceiverCore> core;
+  const std::atomic<bool>* stop = control->stop_flag();
+  auto record_failure = [&](const std::string& message) {
+    control->errors().set("receiver", message);
+    control->set_terminal_cause(TerminalCause::kRuntimeError, message);
+    control->request_stop();
+  };
   try {
     const bool buffered = config.playout_delay_ns > 0;
-    // The sender offers at most rate_pps * duration_s sequences; size the active window so
-    // none of them can fall out of the tracker while it is still an active duplicate candidate.
+    // Benchmark runs offer sequences [0, offered); pin the session id and fixed 2^24 window.
     const std::uint64_t offered = static_cast<std::uint64_t>(config.rate_pps) *
                                   static_cast<std::uint64_t>(config.duration_s);
-    std::uint32_t tracker_window = SequenceTracker::kDefaultWindowSize;
-    while (static_cast<std::uint64_t>(tracker_window) < offered + 1u &&
-           tracker_window < (1u << 24)) {
-      tracker_window <<= 1;
-    }
-    // Benchmark runs pin the sender's session id so only this run's packets are accepted.
+    const std::uint32_t expected_count = static_cast<std::uint32_t>(offered);
     core = std::make_unique<ReceiverCore>(config.payload_bytes, true, session_id, buffered,
-                                          tracker_window);
+                                          expected_count);
+    // Readiness barrier: the orchestrator starts the sender only after this store.
+    if (ready != nullptr) {
+      ready->store(true, std::memory_order_release);
+    }
     SystemClock clock;
     std::array<std::uint8_t, kMaxUdpDatagram> receive_buffer{};
-    bool fatal_collector = false;
-    std::string fatal_error;
+    bool fatal = false;
 
     auto drain_available = [&]() {
       for (;;) {
@@ -547,16 +574,8 @@ void run_benchmark_receiver(UdpSocket* socket, const ReportConfig& config,
           return;
         }
         if (status == IoStatus::kError) {
-          if (fatal_error.empty()) {
-            fatal_error = "receiver recv: " + recv_error;
-          }
-          if (errors != nullptr) {
-            errors->set("receiver", fatal_error);
-          }
-          if (stop != nullptr) {
-            stop->store(true);
-          }
-          fatal_collector = true;
+          record_failure("receiver recv: " + recv_error);
+          fatal = true;
           return;
         }
         const std::uint64_t t_recv = clock.now_ns();
@@ -566,7 +585,7 @@ void run_benchmark_receiver(UdpSocket* socket, const ReportConfig& config,
           continue;
         }
         if (!collector_push_arrival(collector, outcome.sequence, outcome.tx_ns, outcome.rx_ns)) {
-          fatal_collector = true;
+          fatal = true;
           return;
         }
         if (buffered) {
@@ -582,6 +601,7 @@ void run_benchmark_receiver(UdpSocket* socket, const ReportConfig& config,
         break;
       }
       if (graceful_stop != nullptr && graceful_stop->load()) {
+        // Post-sender grace: drain everything currently queued without dropping packets.
         drain_available();
         break;
       }
@@ -589,44 +609,28 @@ void run_benchmark_receiver(UdpSocket* socket, const ReportConfig& config,
       const bool readable = socket->wait_readable(5, &wait_error);
       if (!readable) {
         if (!wait_error.empty()) {
-          if (errors != nullptr) {
-            errors->set("receiver", "receiver wait_readable: " + wait_error);
-          }
-          if (stop != nullptr) {
-            stop->store(true);
-          }
+          record_failure("receiver wait_readable: " + wait_error);
           break;
         }
         continue;
       }
       drain_available();
-      if (fatal_collector) {
+      if (fatal) {
         break;
       }
     }
   } catch (const std::exception& exception) {
-    if (errors != nullptr) {
-      try {
-        errors->set("receiver", exception.what());
-      } catch (...) {
-      }
-    }
-    if (stop != nullptr) {
-      stop->store(true);
+    try {
+      record_failure(exception.what());
+    } catch (...) {
     }
   } catch (...) {
-    if (errors != nullptr) {
-      try {
-        errors->set("receiver", "unknown exception");
-      } catch (...) {
-      }
-    }
-    if (stop != nullptr) {
-      stop->store(true);
+    try {
+      record_failure("unknown exception");
+    } catch (...) {
     }
   }
   *summary = core != nullptr ? core->summary_ : ReceiverSummary{};
 }
-
 }  // namespace internal
 }  // namespace jitterlab

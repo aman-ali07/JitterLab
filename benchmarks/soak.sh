@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=benchmarks/common.sh
 source "$SCRIPT_DIR/common.sh"
 
-LOG="${JITTERLAB_SOAK_LOG:-/tmp/opencode/jitterlab-soak.log}"
+LOG="${JITTERLAB_SOAK_LOG:-$JITTERLAB_STAGE_ROOT_DEFAULT/soak.log}"
 jitterlab_require_tmp_subdir "$LOG"
 mkdir -p "$(dirname "$LOG")"
 

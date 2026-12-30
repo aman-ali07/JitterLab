@@ -195,6 +195,14 @@ TEST(Metrics, LatencyAndThroughput) {
   EXPECT_DOUBLE_EQ(fractional.sent_packets_per_s, 1.5);
   EXPECT_DOUBLE_EQ(fractional.delivered_packets_per_s, 0.0);
 
+  // never-seen-red: every throughput value is exact-rational rounded to 6 decimals.
+  const ThroughputSummary rounded =
+      jitterlab::compute_throughput(1, 2, 5, 3);
+  EXPECT_DOUBLE_EQ(rounded.sent_payload_bytes_per_s, 1.666667);
+  EXPECT_DOUBLE_EQ(rounded.delivered_payload_bytes_per_s, 3.333333);
+  EXPECT_DOUBLE_EQ(rounded.sent_packets_per_s, 0.333333);
+  EXPECT_DOUBLE_EQ(rounded.delivered_packets_per_s, 0.666667);
+
   EXPECT_THROW(jitterlab::compute_throughput(10, 10, 64, 0),
                std::invalid_argument);
 }
@@ -302,16 +310,22 @@ TEST(Metrics, RatioDenominators) {
   EXPECT_FALSE(jitterlab::safe_ratio(5, 0).has_value());
   EXPECT_FALSE(jitterlab::safe_ratio(0, 0).has_value());
 
+  // never-seen-red: safe_ratio rounds the exact rational to 6 decimals (half away).
   const auto third = jitterlab::safe_ratio(1, 3);
   ASSERT_TRUE(third.has_value());
-  EXPECT_DOUBLE_EQ(*third, 1.0 / 3.0);
+  EXPECT_DOUBLE_EQ(*third, 0.333333);
+  const auto two_thirds = jitterlab::safe_ratio(2, 3);
+  ASSERT_TRUE(two_thirds.has_value());
+  EXPECT_DOUBLE_EQ(*two_thirds, 0.666667);
 }
 
 TEST(Metrics, MeanRounding) {
-  // Mean of {10, 10, 11} = 31/3 = 10.333333... -> 10.333333 at report precision.
+  // never-seen-red: mean is exact u128 sum/count rounded half-away to 6 decimals.
+  // Mean of {10, 10, 11} = 31/3 = 10.333333... -> 10.333333.
   const LatencySummary summary =
       jitterlab::summarize_latency({10, 10, 11});
   ASSERT_TRUE(summary.mean_ns.has_value());
+  EXPECT_DOUBLE_EQ(*summary.mean_ns, 10.333333);
   EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(*summary.mean_ns), 10.333333);
 
   EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(1.0 / 3.0), 0.333333);
@@ -334,8 +348,16 @@ TEST(Metrics, FormatFixed6) {
   EXPECT_EQ(jitterlab::format_fixed_6(1.23456789), "1.234568");
   EXPECT_EQ(jitterlab::format_fixed_6(-1.23456789), "-1.234568");
   EXPECT_EQ(jitterlab::format_fixed_6(999999.9999996), "1000000.000000");
-  // Large magnitude fallback beyond the int64 fixed-point range (exact in binary).
+  // never-seen-red: large values follow exact binary-rational rounding/formatting,
+  // including the fallback path beyond u128 scaled range.
   EXPECT_EQ(jitterlab::format_fixed_6(1e15), "1000000000000000.000000");
+  EXPECT_EQ(jitterlab::format_fixed_6(-1e15), "-1000000000000000.000000");
+  EXPECT_EQ(jitterlab::format_fixed_6(1e20), "100000000000000000000.000000");
+  // 2^107 exceeds the u128 scaled path; it is an exact integer.
+  EXPECT_EQ(jitterlab::format_fixed_6(std::ldexp(1.0, 107)),
+            "162259276829213363391578010288128.000000");
+  EXPECT_EQ(jitterlab::format_fixed_6(-std::ldexp(1.0, 107)),
+            "-162259276829213363391578010288128.000000");
   // Large exact tie: 1/128 = 0.0078125 -> 7812.5 at 6 decimals; half-away gives .007813.
   EXPECT_EQ(jitterlab::format_fixed_6(10000001100000.0078125L),
             "10000001100000.007813");
@@ -346,36 +368,59 @@ TEST(Metrics, FormatFixed6) {
             "0.000000");
 }
 
-TEST(Metrics, DecimalAwareRounding) {
-  // Decimal ties whose nearest binary double lies just below the half boundary
-  // must still round half away from zero.
-  EXPECT_EQ(jitterlab::format_fixed_6(5e-7), "0.000001");
-  EXPECT_EQ(jitterlab::format_fixed_6(-5e-7), "-0.000001");
-  EXPECT_EQ(jitterlab::format_fixed_6(0.0001245), "0.000125");
-  EXPECT_EQ(jitterlab::format_fixed_6(-0.0001245), "-0.000125");
+TEST(Metrics, ExactBinaryRounding) {
+  // never-seen-red: format_fixed_6 and round_to_6_decimals treat the double's exact
+  // binary rational (half away from zero at the 6th decimal). Decimal ties whose
+  // nearest double lies just below the half boundary therefore round down.
+  EXPECT_EQ(jitterlab::format_fixed_6(5e-7), "0.000000");
+  EXPECT_EQ(jitterlab::format_fixed_6(-5e-7), "0.000000");
+  EXPECT_EQ(jitterlab::format_fixed_6(0.0001245), "0.000124");
+  EXPECT_EQ(jitterlab::format_fixed_6(-0.0001245), "-0.000124");
 
-  // A reachable report ratio: 5 / 10,000,000 = 0.0000005.
-  const double ratio = 5.0 / 10000000.0;
-  EXPECT_EQ(jitterlab::format_fixed_6(ratio), "0.000001");
-  EXPECT_EQ(jitterlab::format_fixed_6(-ratio), "-0.000001");
+  EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(5e-7), 0.0);
+  const double neg_zero = jitterlab::round_to_6_decimals(-5e-7);
+  EXPECT_DOUBLE_EQ(neg_zero, 0.0);
+  EXPECT_FALSE(std::signbit(neg_zero));
+  EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(0.0001245), 0.000124);
+  EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(-0.0001245), -0.000124);
 
-  EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(5e-7), 0.000001);
-  EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(-5e-7), -0.000001);
-  EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(0.0001245), 0.000125);
-  EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(-0.0001245), -0.000125);
-  EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(ratio), 0.000001);
-
-  // Preserve existing ties, non-leak formatting, and below-tie behavior.
+  // Preserve exact ties at binary boundaries and below-tie behavior.
   EXPECT_EQ(jitterlab::format_fixed_6(0.0000015), "0.000002");
   EXPECT_EQ(jitterlab::format_fixed_6(-0.0000015), "-0.000002");
   EXPECT_EQ(jitterlab::format_fixed_6(1.2345675), "1.234568");
   EXPECT_EQ(jitterlab::format_fixed_6(-1.2345675), "-1.234568");
   EXPECT_EQ(jitterlab::format_fixed_6(0.1), "0.100000");
   EXPECT_EQ(jitterlab::format_fixed_6(0.0000004), "0.000000");
+  EXPECT_EQ(jitterlab::format_fixed_6(-0.0000004), "0.000000");
   EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(0.0000015), 0.000002);
   EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(-0.0000015), -0.000002);
   EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(1.2345675), 1.234568);
   EXPECT_DOUBLE_EQ(jitterlab::round_to_6_decimals(-1.2345675), -1.234568);
+}
+
+TEST(Metrics, RationalFormattingHalfAway) {
+  // never-seen-red: exact rational formatting/rounding uses __int128 arithmetic,
+  // half away from zero, always six decimals.
+  EXPECT_EQ(jitterlab::format_rational_fixed_6(1, 3), "0.333333");
+  EXPECT_EQ(jitterlab::format_rational_fixed_6(2, 3), "0.666667");
+  EXPECT_EQ(jitterlab::format_rational_fixed_6(5, 10000000), "0.000001");
+  EXPECT_EQ(jitterlab::format_rational_fixed_6(1, 2000000), "0.000001");
+  EXPECT_EQ(jitterlab::format_rational_fixed_6(1, 4), "0.250000");
+  EXPECT_EQ(jitterlab::format_rational_fixed_6(0, 7), "0.000000");
+  EXPECT_EQ(jitterlab::format_rational_fixed_6(1000000, 1), "1000000.000000");
+
+  EXPECT_DOUBLE_EQ(jitterlab::round_rational_to_6_decimals(1, 3), 0.333333);
+  EXPECT_DOUBLE_EQ(jitterlab::round_rational_to_6_decimals(2, 3), 0.666667);
+  EXPECT_DOUBLE_EQ(jitterlab::round_rational_to_6_decimals(5, 10000000),
+                   0.000001);
+  EXPECT_DOUBLE_EQ(jitterlab::round_rational_to_6_decimals(1, 2000000),
+                   0.000001);
+  EXPECT_DOUBLE_EQ(jitterlab::round_rational_to_6_decimals(1, 4), 0.25);
+
+  EXPECT_THROW(jitterlab::format_rational_fixed_6(1, 0),
+               std::invalid_argument);
+  EXPECT_THROW(jitterlab::round_rational_to_6_decimals(1, 0),
+               std::invalid_argument);
 }
 
 TEST(Metrics, OccupancyMean) {
@@ -390,6 +435,17 @@ TEST(Metrics, OccupancyMean) {
   const auto zero_integral = jitterlab::mean_occupancy(0, 100);
   ASSERT_TRUE(zero_integral.has_value());
   EXPECT_DOUBLE_EQ(*zero_integral, 0.0);
+
+  // never-seen-red: mean occupancy is exact rational rounded to 6 decimals.
+  const auto two_thirds = jitterlab::mean_occupancy(2, 3);
+  ASSERT_TRUE(two_thirds.has_value());
+  EXPECT_DOUBLE_EQ(*two_thirds, 0.666667);
+  const auto one_third = jitterlab::mean_occupancy(1, 3);
+  ASSERT_TRUE(one_third.has_value());
+  EXPECT_DOUBLE_EQ(*one_third, 0.333333);
+  const auto exact_half_unit = jitterlab::mean_occupancy(1, 2000000);
+  ASSERT_TRUE(exact_half_unit.has_value());
+  EXPECT_DOUBLE_EQ(*exact_half_unit, 0.000001);
 
   // Zero active duration has no defined mean.
   EXPECT_FALSE(jitterlab::mean_occupancy(1000, 0).has_value());
@@ -423,6 +479,8 @@ TEST(Metrics, AccountingIdentities) {
   }
 
   // (3) datagrams_total == sum(invalid_*) + foreign_session + valid_datagrams
+  // (never-seen-red: the former invalid_session category was removed; zero sessions
+  // are foreign_session and are covered by the foreign_session term.)
   {
     AccountingInputs in = raw_fixture();
     in.datagrams_total += 1;
@@ -439,22 +497,6 @@ TEST(Metrics, AccountingIdentities) {
     in.foreign_session += 1;
     EXPECT_FALSE(jitterlab::check_accounting(in).empty());
   }
-  // invalid_session is part of sum(invalid_*).
-  {
-    AccountingInputs in = raw_fixture();
-    in.invalid_session = 1;
-    in.datagrams_total += 1;
-    EXPECT_TRUE(jitterlab::check_accounting(in).empty());
-  }
-  {
-    AccountingInputs in = raw_fixture();
-    in.invalid_session = 1;
-    const auto failures = jitterlab::check_accounting(in);
-    ASSERT_EQ(failures.size(), 1u);
-    EXPECT_EQ(failures[0],
-              "datagrams_total != sum(invalid_*) + foreign_session + valid_datagrams");
-  }
-
   // (4) valid_datagrams == unique_arrivals + duplicates + stale_outside_window
   {
     AccountingInputs in = raw_fixture();
