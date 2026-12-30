@@ -108,6 +108,7 @@ entries are kept for history; post-synthesis entries start 2026-12-30.
 | 2026-12-30 | orchestrator | **Docs deliverables + scans** | Added `docs/PERFORMANCE.md`, `docs/DEMO.md`, `docs/NON_GOALS.md` (linked from PRD §10); updated README/TESTING/ROADMAP/AGENTS/benchmarks README/MANIFEST; removed stale pre-synthesis top-level result files; relative Markdown link scan 0 broken; schema-v1 stale-term grep only explicit negations/historical records; exact report assertions rechecked by test suite |
 | 2026-12-30 | website | **Single-page component explainer + Pages** | `site/` Next.js 16 static export built in `/tmp/opencode/jitterlab-site` (`NEXT_PUBLIC_BASE_PATH=/JitterLab npm run build`); Playwright desktop/mobile checks: 16 component cards, 9 pipeline stages, 3 report views, 3 install tabs, copy-to-clipboard, mobile menu, no overflow/console errors, WebGL shader `glError=0`; live at <https://aman-ali07.github.io/JitterLab/> via `.github/workflows/pages.yml` (run 52760617938 success); live check: title, shader, fonts, 16 cards, 9 stages, 0 errors |
 | 2026-12-30 | website | **Spacing/alignment polish pass** | CSS-only edits in `site/app/globals.css` (hero padding/stat insets, section vs hero padding, mobile menu inset matching `.wrap`, terminal/codeblock head-body insets, verify-item baseline alignment, 8px tab gap, mobile limits stacking); Playwright measurements at 1440/1280/390: hero 1000px at 1440×1000, section/hero edges align, terminal head/body 20px, codeblock 16px, mobile menu links at x=18 matching wrap, 0 console errors, no page overflow; functional recheck 16 cards / filter 5-5-4-2 / 9 stages / 3 report views / clipboard copy green |
+| 2026-12-30 | website | **Hero spacing fix** | Removed bottom-anchored flex layout and oversized nested hero paddings; hero now flows top-down with `min-height: min(100svh, 900px)`, `padding: clamp(132px,17vh,176px) 0 clamp(44px,5vh,60px)`, uniform 24/24/30/14/36px internal rhythm, mobile padding 92/28 with 20/20/26/12/28 rhythm. Playwright geometry: 1366×768 hero 809 (kicker 132, stats 659–764 fully above fold); 1440×1000 hero 900 (kicker 170, stats 704–809); 1920×1080 hero 900; 390×844 hero 844 exactly with all stats visible; functional recheck 16 cards / 9 stages / report tabs / clipboard / 0 console errors green |
 
 ## Test classification (M0-T6 / synthesis)
 
@@ -192,6 +193,27 @@ Evidence:
   - Playwright functional recheck: 16 cards, filters 5/5/4/2/16, 9 stages, 3 report views,
     3 install tabs, clipboard copy, 0 console errors, no page horizontal overflow
 Known limits / never-seen-red: Visual review by Playwright screenshots, not a pixel-diff test.
+Docs updated: docs/PROGRESS.md
+Next recommended task: none required for v1
+```
+
+### 2026-12-30 — Website lane — hero layout spacing fix
+
+```text
+Task: Website (out-of-roadmap) — fix hero spacing/alignment
+Status: done
+Files changed: site/app/globals.css, docs/PROGRESS.md
+Behavior: Replaced flex-end + nested 150/44px paddings with top-down flow: hero
+  min-height min(100svh, 900px), outer padding clamp(132px,17vh,176px)/clamp(44px,5vh,60px),
+  internal rhythm 24/24/30/14/36, mobile 92/28 with 20/20/26/12/28. All hero content and
+  stats stay above the fold at 1366×768 and 390×844; no oversized top gap on 1920×1080.
+Evidence:
+  - Rebuilt in /tmp/opencode/jitterlab-site → rc 0
+  - Playwright geometry: 1366×768 hero 809, stats 659–764; 1440×1000 hero 900, stats
+    704–809; 1920×1080 hero 900; 390×844 hero 844, stats 568–788
+  - Playwright functional recheck: 16 cards, 9 stages, report tabs, clipboard copy,
+    0 console errors
+Known limits / never-seen-red: Visual check from Playwright screenshots only.
 Docs updated: docs/PROGRESS.md
 Next recommended task: none required for v1
 ```
