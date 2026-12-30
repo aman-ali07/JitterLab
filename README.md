@@ -8,6 +8,7 @@
 
 [![Release](https://img.shields.io/github/v/release/aman-ali07/JitterLab?style=flat-square&color=22D3EE)](https://github.com/aman-ali07/JitterLab/releases/tag/v1.0.0)
 [![CI](https://github.com/aman-ali07/JitterLab/actions/workflows/ci.yml/badge.svg)](https://github.com/aman-ali07/JitterLab/actions/workflows/ci.yml)
+[![Website](https://img.shields.io/badge/website-live-D9FF9A?style=flat-square)](https://aman-ali07.github.io/JitterLab/)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?style=flat-square&logo=cplusplus&logoColor=white)](https://isocpp.org/)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20POSIX%20UDP-0B1220?style=flat-square&logo=linux&logoColor=white)](#quick-start)
 [![Tests](https://img.shields.io/badge/tests-115%20GoogleTest%20cases-22D3EE?style=flat-square)](#verification--evidence)
@@ -28,6 +29,7 @@ It is a small systems project with a large obsession: **every number in this rep
 
 ## Contents
 
+- [Live website](https://aman-ali07.github.io/JitterLab/)
 - [Why JitterLab](#why-jitterlab)
 - [Install](#install)
 - [Beginner's guide](docs/BEGINNER_GUIDE.md)
@@ -336,6 +338,7 @@ jitterlab/
 ├── src/                       # implementations + main.cpp
 ├── tests/                     # GoogleTest suites + fake clock/transport/wait seam
 ├── benchmarks/                # matrix, demo, soak scripts + curated results/
+├── site/                      # single-page component explainer (Next.js static export)
 ├── docs/                      # PRD, architecture, protocol, CLI, testing, ADRs, progress board
 ├── AGENTS.md                  # AI-agent operating contract used to build the project
 ├── LICENSE                    # MIT
