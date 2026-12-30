@@ -1,0 +1,41 @@
+name: Release packages
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build .deb and tar.gz
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure Release
+        run: >-
+          cmake -S . -B /tmp/opencode/jitterlab-build-pkg -G Ninja
+          -DCMAKE_BUILD_TYPE=Release -DJITTERLAB_BUILD_TESTS=OFF
+      - name: Build
+        run: cmake --build /tmp/opencode/jitterlab-build-pkg -j2
+      - name: Package
+        working-directory: /tmp/opencode/jitterlab-build-pkg
+        run: |
+          cpack -G DEB
+          cpack -G TGZ
+      - name: Upload packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || \
+            gh release create "$GITHUB_REF_NAME" \
+              --title "JitterLab $GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" \
+            /tmp/opencode/jitterlab-build-pkg/jitterlab_*.deb \
+            /tmp/opencode/jitterlab-build-pkg/jitterlab-*-Linux-x86_64.tar.gz \
+            --clobber

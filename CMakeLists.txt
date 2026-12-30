@@ -110,3 +110,25 @@ if(JITTERLAB_BUILD_TESTS)
   set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/support/ctest_environment.cmake")
 endif()
+
+# Packaging (v1.0 release assets): .deb and .tar.gz with the jitterlab binary + docs.
+include(GNUInstallDirs)
+install(TARGETS jitterlab RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(FILES README.md LICENSE DESTINATION "share/doc/jitterlab")
+
+set(CPACK_PACKAGE_NAME "jitterlab")
+set(CPACK_PACKAGE_VENDOR "Aman Ali")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+  "C++17 Linux loopback UDP impairment, jitter-buffer, and measurement engine")
+set(CPACK_PACKAGE_CONTACT "Aman Ali <aliaman11072003@gmail.com>")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+set(CPACK_RESOURCE_FILE_README "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+set(CPACK_DEBIAN_PACKAGE_MAINTAINER "Aman Ali <aliaman11072003@gmail.com>")
+set(CPACK_DEBIAN_PACKAGE_SECTION "net")
+set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
+set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/aman-ali07/JitterLab")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_PACKAGE_FILE_NAME "jitterlab-${PROJECT_VERSION}-Linux-x86_64")
+set(CPACK_GENERATOR "DEB;TGZ")
+include(CPack)

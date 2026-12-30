@@ -27,7 +27,7 @@ It is a small systems project with a large obsession: **every number in this rep
 ## Contents
 
 - [Why JitterLab](#why-jitterlab)
-- [Quick start](#quick-start)
+- [Install](#install)
 - [See it in action](#see-it-in-action)
 - [How it works](#how-it-works)
 - [Verification & evidence](#verification--evidence)
@@ -51,7 +51,29 @@ It is a small systems project with a large obsession: **every number in this rep
 | **Verified three ways** | GoogleTest catalog, Debug/ASan/UBSan/TSan verification gates, and a benchmark matrix + demo + opt-in soak toolkit; observed results are recorded in [`docs/PROGRESS.md`](docs/PROGRESS.md). |
 | **Built with an evidence-driven agent workflow** | Planned, implemented, audited, and verified against a repo-native contract (`AGENTS.md`), with parallel work lanes and recorded evidence — documented, not hand-waved. |
 
-## Quick start
+## Install
+
+### Debian / Ubuntu package
+
+Download `jitterlab_1.0.0_amd64.deb` from the [v1.0.0 release](https://github.com/aman-ali07/JitterLab/releases/tag/v1.0.0) and install it:
+
+```sh
+sudo apt install ./jitterlab_1.0.0_amd64.deb
+jitterlab --version
+```
+
+### Prebuilt binary tarball
+
+```sh
+tar -xzf jitterlab-1.0.0-Linux-x86_64.tar.gz
+sudo install -m 0755 jitterlab-1.0.0-Linux-x86_64/bin/jitterlab /usr/local/bin/jitterlab
+jitterlab --version
+```
+
+The release's `jitterlab-v1.0.0-evidence.tar.gz` is the **benchmark evidence bundle** (JSON/CSV
+reports and docs), not an installer — extract it to inspect the published measurements.
+
+### Build from source
 
 Requirements: Linux, CMake ≥ 3.20, Ninja, a C++17 compiler, and Python 3 (benchmark scripts only). GoogleTest is resolved via `find_package` with a pinned FetchContent fallback (v1.14.0), so no system install is needed. Presets build out of tree under `/tmp/opencode`, keeping the repository clean.
 
@@ -84,6 +106,15 @@ BIN=/tmp/opencode/jitterlab-build/jitterlab
 ```
 
 Omitting `--json-out` writes `results.json` in the current working directory. Every option, default, range, and exit code is specified in [`docs/CLI.md`](docs/CLI.md). `jitterlab --version`, `jitterlab --help`, and `jitterlab <command> --help` are always available; short option aliases are not accepted.
+
+### Build a package yourself
+
+```sh
+cmake -S . -B /tmp/opencode/jitterlab-build-pkg -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DJITTERLAB_BUILD_TESTS=OFF
+cmake --build /tmp/opencode/jitterlab-build-pkg -j2
+cd /tmp/opencode/jitterlab-build-pkg && cpack -G DEB && cpack -G TGZ
+```
 
 ### Benchmarks & demo
 
