@@ -22,12 +22,15 @@
 
 It is a small systems project with a large obsession: **every number in this repository came from a real execution.**
 
+> **New here?** Start with the [Beginner's Guide](docs/BEGINNER_GUIDE.md) — plain-English instructions, a 15-second walkthrough, and definitions for every number in the output. No networking background needed.
+
 > **At a glance:** 21k lines of C++17/CMake/tests · 115 GoogleTest cases · Debug + ASan/UBSan/LSan + TSan clean · 21-run reproducible benchmark matrix · 60 s soak · zero hand-entered results.
 
 ## Contents
 
 - [Why JitterLab](#why-jitterlab)
 - [Install](#install)
+- [Beginner's guide](docs/BEGINNER_GUIDE.md)
 - [See it in action](#see-it-in-action)
 - [How it works](#how-it-works)
 - [Verification & evidence](#verification--evidence)
@@ -344,6 +347,7 @@ jitterlab/
 | Document | What it answers |
 |---|---|
 | [`docs/PRD.md`](docs/PRD.md) | Canonical product requirements |
+| [`docs/BEGINNER_GUIDE.md`](docs/BEGINNER_GUIDE.md) | Plain-English intro, first run, and glossary for non-specialists |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Modules, threads, queues, lifecycle, invariants |
 | [`docs/PROTOCOL.md`](docs/PROTOCOL.md) | 24-byte wire format, validation order, sequence arithmetic |
 | [`docs/IMPAIRMENT.md`](docs/IMPAIRMENT.md) | Seeded loss/burst/delay/jitter/reorder model |
