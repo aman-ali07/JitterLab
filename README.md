@@ -55,9 +55,8 @@ It is a small systems project with a large obsession: **every number in this rep
 
 ### Debian / Ubuntu package
 
-Download `jitterlab_1.0.0_amd64.deb` from the [v1.0.0 release](https://github.com/aman-ali07/JitterLab/releases/tag/v1.0.0) and install it:
-
 ```sh
+wget https://github.com/aman-ali07/JitterLab/releases/download/v1.0.0/jitterlab_1.0.0_amd64.deb
 sudo apt install ./jitterlab_1.0.0_amd64.deb
 jitterlab --version
 ```
@@ -65,6 +64,7 @@ jitterlab --version
 ### Prebuilt binary tarball
 
 ```sh
+wget https://github.com/aman-ali07/JitterLab/releases/download/v1.0.0/jitterlab-1.0.0-Linux-x86_64.tar.gz
 tar -xzf jitterlab-1.0.0-Linux-x86_64.tar.gz
 sudo install -m 0755 jitterlab-1.0.0-Linux-x86_64/bin/jitterlab /usr/local/bin/jitterlab
 jitterlab --version
