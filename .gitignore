@@ -1,0 +1,8 @@
+# Local tooling / editor caches
+.serena/
+.DS_Store
+*.swp
+
+# Out-of-tree CMake builds (presets normally use /tmp/opencode)
+build/
+cmake-build-*/
