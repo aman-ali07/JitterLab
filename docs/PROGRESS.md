@@ -107,6 +107,7 @@ entries are kept for history; post-synthesis entries start 2026-12-30.
 | 2026-12-30 | orchestrator | **Opt-in soak (M6-T7)** | `JITTERLAB_TEST_BIN=/tmp/opencode/jitterlab-build-release/jitterlab_tests JITTERLAB_LONG_RUN_DURATION=60 JITTERLAB_SOAK_LOG=/tmp/opencode/jitterlab-soak-final.log benchmarks/soak.sh` → rc 0, `[ OK ] Loopback.LongRunOptIn (121059 ms)`, `[ PASSED ] 1 test` (60 s raw + 60 s buffered); log `/tmp/opencode/m6-soak-final.log` |
 | 2026-12-30 | orchestrator | **Docs deliverables + scans** | Added `docs/PERFORMANCE.md`, `docs/DEMO.md`, `docs/NON_GOALS.md` (linked from PRD §10); updated README/TESTING/ROADMAP/AGENTS/benchmarks README/MANIFEST; removed stale pre-synthesis top-level result files; relative Markdown link scan 0 broken; schema-v1 stale-term grep only explicit negations/historical records; exact report assertions rechecked by test suite |
 | 2026-12-30 | website | **Single-page component explainer + Pages** | `site/` Next.js 16 static export built in `/tmp/opencode/jitterlab-site` (`NEXT_PUBLIC_BASE_PATH=/JitterLab npm run build`); Playwright desktop/mobile checks: 16 component cards, 9 pipeline stages, 3 report views, 3 install tabs, copy-to-clipboard, mobile menu, no overflow/console errors, WebGL shader `glError=0`; live at <https://aman-ali07.github.io/JitterLab/> via `.github/workflows/pages.yml` (run 52760617938 success); live check: title, shader, fonts, 16 cards, 9 stages, 0 errors |
+| 2026-12-30 | website | **Spacing/alignment polish pass** | CSS-only edits in `site/app/globals.css` (hero padding/stat insets, section vs hero padding, mobile menu inset matching `.wrap`, terminal/codeblock head-body insets, verify-item baseline alignment, 8px tab gap, mobile limits stacking); Playwright measurements at 1440/1280/390: hero 1000px at 1440×1000, section/hero edges align, terminal head/body 20px, codeblock 16px, mobile menu links at x=18 matching wrap, 0 console errors, no page overflow; functional recheck 16 cards / filter 5-5-4-2 / 9 stages / 3 report views / clipboard copy green |
 
 ## Test classification (M0-T6 / synthesis)
 
@@ -169,6 +170,29 @@ Evidence:
 Known limits / never-seen-red: Site content is static text authored from committed docs;
   no automated content-drift test against docs/PERFORMANCE.md.
 Docs updated: README.md, docs/PROGRESS.md, site/README.md
+Next recommended task: none required for v1
+```
+
+### 2026-12-30 — Website lane — spacing and alignment pass
+
+```text
+Task: Website (out-of-roadmap) — spacing/alignment polish only (stageshow craft rules)
+Status: done
+Files changed: site/app/globals.css, docs/PROGRESS.md
+Behavior: Layout-only spacing/alignment fixes: uniform hero-stat horizontal insets with
+  first-left/last-right zero and matching mobile 2x2 pads; hero bottom padding so it fits
+  100svh without double padding; mobile menu inset matches .wrap gutter; terminal head/body
+  share 20px inset; codeblock head/pre share 16px inset; verify-item cards flex so command
+  lines bottom-align; component-top baseline align; 8px install tab gap; limits list stacks
+  label/value on mobile. No color, type, copy, or interaction changes.
+Evidence:
+  - Rebuilt export in /tmp/opencode/jitterlab-site → rc 0; served at 127.0.0.1:4321
+  - Playwright measure 1440×1000: hero height 1000, stats end 40px above border; head/body
+    insets 20px/20px; codeblock 16px/16px; mobile menu link x=18 = brand x=18
+  - Playwright functional recheck: 16 cards, filters 5/5/4/2/16, 9 stages, 3 report views,
+    3 install tabs, clipboard copy, 0 console errors, no page horizontal overflow
+Known limits / never-seen-red: Visual review by Playwright screenshots, not a pixel-diff test.
+Docs updated: docs/PROGRESS.md
 Next recommended task: none required for v1
 ```
 
